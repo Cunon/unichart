@@ -887,6 +887,108 @@ def test_session_round_trip():
     assert len(fresh.last_fig.data) == len(nb.last_fig.data)
 
 
+TOP_BAND_CALLS = {
+    'plot': lambda nb, **k: nb.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2, **k),
+    'plot_ymult': lambda nb, **k: nb.plot_ymult(x='time_s', y=['rpm', 'cht_c'], **k),
+    'plot_marginal': lambda nb, **k: nb.plot_marginal(x='rpm', y='torque_nm', **k),
+    'bar': lambda nb, **k: nb.bar(x='phase', y='fuel_kgh', agg='mean', **k),
+    'bar dataset_x': lambda nb, **k: nb.bar(y=['fuel_kgh', 'egt_c'], by='dataset_x', **k),
+    'box': lambda nb, **k: nb.box(x='phase', y='eta_pct', **k),
+    'histogram': lambda nb, **k: nb.histogram(x='cht_c', nbins=40, **k),
+    'contour': lambda nb, **k: nb.contour(x='rpm', y='torque_nm', z='eta_pct', **k),
+    'polar': lambda nb, **k: nb.polar(x='time_s', y='rpm', **k),
+}
+
+
+def _drawn(call, **kw):
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        call(nb, **kw)
+    return nb.last_fig
+
+
+def test_suptitle_and_legend_off_free_the_top_band():
+    """suptitle=False draws no title and legend='off' no legend, for every
+    plot method, and each gives its room back: the top margin shrinks with
+    each one switched off, down to a small pad (plus any subplot titles)."""
+    for name, call in TOP_BAND_CALLS.items():
+        full = _drawn(call)
+        untitled = _drawn(call, suptitle=False)
+        unlisted = _drawn(call, legend='off')
+        bare = _drawn(call, suptitle=False, legend='off')
+        assert full.layout.title.text and not untitled.layout.title.text, name
+        assert unlisted.layout.showlegend is False, name
+        assert untitled.layout.margin.t < full.layout.margin.t, name
+        assert unlisted.layout.margin.t < full.layout.margin.t, name
+        assert bare.layout.margin.t < min(untitled.layout.margin.t,
+                                          unlisted.layout.margin.t), name
+        assert bare.layout.margin.t <= 40, (name, bare.layout.margin.t)
+
+
+def test_suptitle_and_legend_off_as_notebook_defaults():
+    """nb.suptitle = False and set_default_format(legend='off') reach every
+    later plot; a call's own suptitle / legend still wins."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.suptitle = False
+        nb.set_default_format(legend='off')
+        for call in (lambda: nb.bar(x='phase', y='fuel_kgh', agg='mean'),
+                     lambda: nb.histogram(x='cht_c'),
+                     lambda: nb.plot(x='time_s', y='rpm')):
+            call()
+            assert not nb.last_fig.layout.title.text
+            assert nb.last_fig.layout.showlegend is False
+        nb.plot(x='time_s', y='rpm', suptitle='Mine', legend='above')
+    assert nb.last_fig.layout.title.text == 'Mine'
+    assert nb.last_fig.layout.showlegend is not False
+
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+        path = Path(tmp) / 'session.json'
+        nb.save_session(path)
+        fresh = _notebook()
+        fresh.load_session(path, replay=False)
+    assert fresh.suptitle is False
+
+
+def test_legend_argument_checked():
+    """The plot methods refuse a legend placement they don't know."""
+    nb = _notebook()
+    for call in (lambda: nb.bar(x='phase', y='fuel_kgh', legend='left'),
+                 lambda: nb.plot(x='time_s', y='rpm', legend='below')):
+        with redirect_stdout(io.StringIO()):
+            with pytest.raises(ValueError, match='legend'):
+                call()
+
+
+def test_right_legend_clears_anchored_second_axis():
+    """With two variables the second y axis sits in the right margin; a
+    legend='right' goes beyond its labels instead of on top of them."""
+    for call in (lambda nb: nb.plot_ymult(x='time_s', y=['rpm', 'cht_c'], legend='right'),
+                 lambda nb: nb.bar(y=['fuel_kgh', 'egt_c'], by='dataset_x', legend='right')):
+        fig = _drawn(call)
+        m = fig.layout.margin
+        inner = fig.layout.width - (80 if m.l is None else m.l) - m.r
+        axis_px = (fig.layout.legend.x - 1) * inner
+        assert axis_px > 30, axis_px          # past the axis's tick labels
+        assert m.r >= axis_px + 150           # and the margin holds both
+
+
+def test_pinned_plot_size_keeps_panels_when_top_band_freed():
+    """With set_plot_size pinned, switching the title and legend off makes
+    the figure shorter by the freed band; the panels keep their size."""
+    figs = []
+    for kw in ({}, dict(suptitle=False, legend='off')):
+        nb = _notebook()
+        with redirect_stdout(io.StringIO()):
+            nb.set_plot_size(6, 4)
+            nb.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2, **kw)
+        figs.append(nb.last_fig)
+    full, bare = figs
+    freed = full.layout.margin.t - bare.layout.margin.t
+    assert freed > 50
+    assert abs((full.layout.height - bare.layout.height) - freed) < 1
+
+
 GRID = dict(x='time_s', y=['rpm', 'torque_nm', 'cht_c', 'eta_pct'], ncols=2)
 
 
@@ -1384,7 +1486,7 @@ def test_method_defaults_clearing_and_checks():
     assert isinstance(frame, pd.DataFrame)
 
     # What the method wouldn't take is refused, and nothing is stored.
-    for bad in (lambda: nb.bar_defaults(legend='right'),
+    for bad in (lambda: nb.bar_defaults(nbins=30),
                 lambda: nb.summary_defaults(1, 2, 3, 4, 5, 6, 7)):
         try:
             bad()
@@ -1440,14 +1542,14 @@ def test_method_defaults_in_sessions():
         assert _n_panels(fresh.last_fig) == 1      # by='vars', as called
 
         # From a newer unichart: what this one can't take is skipped, alone.
-        state['method_defaults'] = {'bar': {'agg': 'sum', 'legend': 'right'},
+        state['method_defaults'] = {'bar': {'agg': 'sum', 'nbins': 30},
                                     'teleport': {'x': 1}}
         path.write_text(json.dumps(session), encoding='utf-8')
         out = io.StringIO()
         with redirect_stdout(out):
             newer = UnichartNotebook()
             newer.load_session(path, replay=False)
-        assert 'bar_defaults(legend=) ignored' in out.getvalue()
+        assert 'bar_defaults(nbins=) ignored' in out.getvalue()
         assert "defaults for 'teleport' ignored" in out.getvalue()
         assert newer.bar_defaults() == {'agg': 'sum'}
 

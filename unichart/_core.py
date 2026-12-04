@@ -806,6 +806,33 @@ def _subplot_title_px(fig):
     return tallest
 
 
+_LEGEND_PLACEMENTS = ('above', 'right', 'off')
+
+
+def _check_legend(legend):
+    """Raise ValueError unless ``legend`` is a placement plot methods take."""
+    if legend not in _LEGEND_PLACEMENTS:
+        raise ValueError(f"legend must be 'above', 'right', or 'off', got {legend!r}")
+    return legend
+
+
+def _has_above_legend(fig):
+    """True when ``fig`` shows a horizontal legend pinned in the top band
+    (the 'above' placement): one hidden with ``showlegend=False`` takes no
+    room there."""
+    leg = fig.layout.legend
+    return (fig.layout.showlegend is not False
+            and leg.orientation == 'h' and leg.yref == 'container')
+
+
+def _suptitle_text(suptitle, default):
+    """The suptitle a builder draws: none (None) for ``suptitle=False``, a
+    given title as it is, else (None, '') the builder's ``default``."""
+    if suptitle is False:
+        return None
+    return suptitle or default
+
+
 def _top_space(title_text, figsize, has_above_legend, title_font_size=None,
                legend_rows=1, legend_px=None, subplot_title_px=0,
                title_gap=None, legend_gap=None):
@@ -835,14 +862,15 @@ def _top_space(title_text, figsize, has_above_legend, title_font_size=None,
     """
     height = (figsize[1] * 100) if figsize else 800
     font = title_font_size or _DEFAULT_TITLE_FONT_PX
-    n_lines = _title_lines(title_text)
+    # No title (suptitle=False): no title lines, and no gap under them.
+    n_lines = _title_lines(title_text) if title_text else 0
     line_px = font * _TITLE_LINE_FACTOR
     # Headroom above the first line grows with the font so large titles aren't
     # clipped at the figure's top edge.
     top_pad = _TITLE_TOP_PAD + max(0.0, font - _DEFAULT_TITLE_FONT_PX) * 0.9
     title_gap = _LEGEND_GAP if title_gap is None else title_gap
     legend_gap = _LEGEND_GAP if legend_gap is None else legend_gap
-    title_band = top_pad + n_lines * line_px + title_gap
+    title_band = top_pad + (n_lines * line_px + title_gap if n_lines else 0.0)
     if has_above_legend:
         legend_band = (max(1, legend_rows) * _LEGEND_ROW_PX if legend_px is None
                        else legend_px)
@@ -3271,7 +3299,7 @@ def uniplot(list_of_datasets, x, y, z=None, plot_type=None, color=None, hue=None
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     fig.update_layout(**_base_layout(
         darkmode, None, figsize,
-        title={'text': suptitle or (f"{x} vs {[str(yi) for yi in dict.fromkeys(y_list)]}" if len(x_list) == 1 else f"{x_list} vs {y_list}"), 'x': 0.5, 'xanchor': 'center'},
+        title={'text': _suptitle_text(suptitle, f"{x} vs {[str(yi) for yi in dict.fromkeys(y_list)]}" if len(x_list) == 1 else f"{x_list} vs {y_list}"), 'x': 0.5, 'xanchor': 'center'},
         showlegend=(legend != 'off'),
         margin=dict(r=right_margin),
         **({'legend': dict(orientation="h")} if legend == 'above' else {}),
@@ -3484,7 +3512,7 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
                            h_px=150 if use_secondary else None),
     )
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or "Dataset Comparison", figsize,
+        darkmode, _suptitle_text(suptitle, "Dataset Comparison"), figsize,
         showlegend=True, margin=dict(r=60),
     ))
 
@@ -3710,7 +3738,7 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
     # offsetgroup so they sit over their own bar instead of the category
     # center. Only valid when bars themselves are offset (barmode='group').
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or f"Bar Comparison: {x}", figsize,
+        darkmode, _suptitle_text(suptitle, f"Bar Comparison: {x}"), figsize,
         barmode=barmode, showlegend=True,
         legend=dict(orientation="h"),
         legend_rows=_legend_rows(legend_names, figsize[0] * 100 if figsize else None),
@@ -3984,7 +4012,7 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
                             d.title_format + (f" · {q}" if q else "") for d, q in panels])
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or "Dataset Bar Comparison", figsize,
+        darkmode, _suptitle_text(suptitle, "Dataset Bar Comparison"), figsize,
         barmode=barmode,
         legend=dict(orientation="h"),
         legend_rows=_legend_rows(y_list + markers_list + overlay_names,
@@ -4161,7 +4189,7 @@ def unibox(list_of_datasets, x, y, boxmode='group', points='outliers', notched=F
     fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles,
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or f"Boxplot Comparison: {x}", figsize,
+        darkmode, _suptitle_text(suptitle, f"Boxplot Comparison: {x}"), figsize,
         boxmode=boxmode, showlegend=True,
         margin=dict(r=80),
         legend=dict(orientation="h"),
@@ -4219,7 +4247,7 @@ def unibox_per_dataset(list_of_datasets, x, y, boxmode='group', points='outliers
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or "Dataset Box Comparison", figsize,
+        darkmode, _suptitle_text(suptitle, "Dataset Box Comparison"), figsize,
         boxmode=boxmode, showlegend=True,
         margin=dict(r=80),
         legend=dict(orientation="h"),
@@ -4269,7 +4297,7 @@ def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
     fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles or x_list,
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or "Distribution Comparison", figsize,
+        darkmode, _suptitle_text(suptitle, "Distribution Comparison"), figsize,
         barmode=barmode, showlegend=True,
         legend=dict(orientation="h")
     ))
@@ -4356,7 +4384,7 @@ def unihistogram_by_dataset(list_of_datasets, x, y=None, histfunc='sum', nbins=N
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or "Dataset Distribution Analysis", figsize,
+        darkmode, _suptitle_text(suptitle, "Dataset Distribution Analysis"), figsize,
         barmode=barmode, showlegend=True,
         legend=dict(orientation="h")
     ))
@@ -4770,7 +4798,7 @@ def unimarginal(list_of_datasets, x, y, marginal='histogram', marginal_x=None, m
     fig = _render_marginal(
         panels, m_x, m_y, marginal_size, nbins, _build_xbins(bin_size, bin_start, bin_end),
         histnorm, alpha, color, hue, marker, markersize, display_parms,
-        suptitle or default_title, xlabel, ylabel, darkmode, figsize, ncols, nrows,
+        _suptitle_text(suptitle, default_title), xlabel, ylabel, darkmode, figsize, ncols, nrows,
         axis_limits, legend, hspace, vspace, spacing_ref, marker_interval, variable_formats)
     if fig is None:
         return None
@@ -4810,7 +4838,7 @@ def unimarginal_per_dataset(list_of_datasets, x, y, marginal='histogram', margin
     fig = _render_marginal(
         panels, m_x, m_y, marginal_size, nbins, _build_xbins(bin_size, bin_start, bin_end),
         histnorm, alpha, color, hue, marker, markersize, display_parms,
-        suptitle or "Dataset Comparison", xlabel, ylabel, darkmode, figsize, ncols, nrows,
+        _suptitle_text(suptitle, "Dataset Comparison"), xlabel, ylabel, darkmode, figsize, ncols, nrows,
         axis_limits, legend, hspace, vspace, spacing_ref, marker_interval, variable_formats)
     if fig is None:
         return None
@@ -5002,7 +5030,7 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
                                            h_px=160 if show_colorbars else None))
     fig.update_layout(**_base_layout(
         darkmode, None, figsize,
-        title={'text': suptitle or f"Contour: {y} vs {x}", 'x': 0.5, 'xanchor': 'center', 'y': 0.98, 'yanchor': 'top', 'yref': 'container'},
+        title={'text': _suptitle_text(suptitle, f"Contour: {y} vs {x}"), 'x': 0.5, 'xanchor': 'center', 'y': 0.98, 'yanchor': 'top', 'yref': 'container'},
         showlegend=True, margin=dict(r=100) if show_colorbars else {},
         legend=dict(orientation="h"),
     ))
@@ -5113,7 +5141,7 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
                                            h_px=160 + 52 * (len(z_list) - 1)))
     fig.update_layout(**_base_layout(
         darkmode, None, figsize,
-        title={'text': suptitle or "Dataset Contour Comparison", 'x': 0.5, 'y': 0.98, 'yref': 'container'},
+        title={'text': _suptitle_text(suptitle, "Dataset Contour Comparison"), 'x': 0.5, 'y': 0.98, 'yref': 'container'},
         showlegend=True, margin=dict(r=100),
         legend=dict(orientation="h"),
     ))
@@ -5970,8 +5998,9 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
                         sectors=_polar_sectors(pairs, thetaunit, direction, rotation,
                                                axis_limits))
     _polar_layout(fig, darkmode, figsize,
-                  suptitle or f"Polar: {_polar_name([yi for _, yi in pairs])} vs "
-                              f"{_polar_name([xi for xi, _ in pairs])}",
+                  _suptitle_text(suptitle,
+                                 f"Polar: {_polar_name([yi for _, yi in pairs])} vs "
+                                 f"{_polar_name([xi for xi, _ in pairs])}"),
                   legend, right_margin=max(80, len(numeric_hue_info) * 100))
     _style_polar_axes(fig, pairs, thetaunit, direction, rotation, hole, axis_limits)
 
@@ -6089,7 +6118,7 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
                         sectors=_polar_sectors(cells, thetaunit, direction, rotation,
                                                axis_limits))
     _polar_layout(fig, darkmode, figsize,
-                  suptitle or f"Polar: {_polar_name(y_list)} vs {x0}", legend)
+                  _suptitle_text(suptitle, f"Polar: {_polar_name(y_list)} vs {x0}"), legend)
     _style_polar_axes(fig, cells, thetaunit, direction, rotation, hole, axis_limits)
 
     listed = set()
@@ -6196,7 +6225,7 @@ def unipolar_contour(list_of_datasets, x, y, z, contours_coloring='fill', colors
                         h_px=(160 + _POLAR_COLORBAR_GAP_PX) if show_colorbars else None,
                         sectors=_polar_sectors(cells, thetaunit, direction, rotation,
                                                axis_limits))
-    _polar_layout(fig, darkmode, figsize, suptitle or f"Polar contour: {y} vs {x}",
+    _polar_layout(fig, darkmode, figsize, _suptitle_text(suptitle, f"Polar contour: {y} vs {x}"),
                   legend, right_margin=100 if show_colorbars else None)
     _style_polar_axes(fig, cells, thetaunit, direction, rotation, hole, axis_limits)
 
@@ -6275,7 +6304,7 @@ def unipolar_contour_per_dataset(list_of_datasets, x, y, z, contours_coloring='f
                         h_px=(160 + _POLAR_COLORBAR_GAP_PX + extra_bars) if beside else None,
                         sectors=_polar_sectors(cells, thetaunit, direction, rotation,
                                                axis_limits))
-    _polar_layout(fig, darkmode, figsize, suptitle or f"Polar contour: {y} vs {x}",
+    _polar_layout(fig, darkmode, figsize, _suptitle_text(suptitle, f"Polar contour: {y} vs {x}"),
                   legend, right_margin=(100 + (0 if beside else extra_bars))
                   if show_colorbars else None)
     _style_polar_axes(fig, cells, thetaunit, direction, rotation, hole, axis_limits)
@@ -6711,7 +6740,7 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
                 **stem_kw,
             ))
 
-    title = suptitle or f"Variables by Dataset ({agg_name})"
+    title = _suptitle_text(suptitle, f"Variables by Dataset ({agg_name})")
     legend_names = ([d.title_format for d in active_ds]
                     + (y_list if show_vars else []) + markers_list)
     fig.update_layout(**_base_layout(
@@ -6812,7 +6841,7 @@ def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers'
             fig.update_layout({f"yaxis{idx_y + 1}": axis_layout})
 
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or "Variables by Dataset", figsize,
+        darkmode, _suptitle_text(suptitle, "Variables by Dataset"), figsize,
         boxmode=boxmode,
         xaxis=dict(domain=[0, x_domain_end], title="Dataset"),
         margin=dict(r=50 + (extras_count * 80)),
@@ -7040,7 +7069,7 @@ def uniplot_ymultaxis(list_of_datasets, x, y,
 
     fig.update_layout(**_base_layout(
         darkmode,
-        suptitle or f"{', '.join(y_list)} vs {x}",
+        _suptitle_text(suptitle, f"{', '.join(y_list)} vs {x}"),
         figsize,
         **layout_extras,
     ))
@@ -10653,6 +10682,39 @@ class UnichartNotebook:
             done.append("watermark")
         print(f"Reset: {', '.join(done) if done else 'nothing'}.")
 
+    def _place_legend(self, fig, legend, suptitle, figsize):
+        """Place ``fig``'s legend for a plot call's ``legend``: 'above' (a
+        horizontal legend in the top band), 'right' (a vertical one in the
+        right margin) or 'off' (none). The top band is re-reserved later, in
+        ``_finalize``, from what the figure then shows, so a hidden legend
+        or no suptitle gives its room back to the plot."""
+        _check_legend(legend)
+        if legend == 'off':
+            fig.update_layout(showlegend=False)
+        elif legend == 'right':
+            _top, _, _ = _top_space(self._suptitle(suptitle), figsize, False)
+            fig.update_layout(
+                showlegend=True,
+                # yref='paper' explicitly: update_layout merges, and an inherited
+                # container yref (from the above-legend default) parks this legend
+                # in the title band, where autoexpand takes it out of the plot area.
+                legend=dict(orientation='v', xanchor='left', x=1.02,
+                            yanchor='top', y=1, yref='paper'),
+                margin=dict(r=self._keep_right_margin(fig, 160), t=_top),
+            )
+        else:  # 'above' (default)
+            _legend, _top = _above_legend_layout(self._suptitle(suptitle), figsize)
+            fig.update_layout(legend=_legend,
+                              margin=dict(r=self._keep_right_margin(fig, 80),
+                                          t=_top))
+        return fig
+
+    def _suptitle(self, suptitle):
+        """The suptitle a plot call draws: its own ``suptitle`` when given
+        (``False`` for none), else the notebook's ``suptitle`` (which may also
+        be ``False``); None or '' leaves the builder's automatic title."""
+        return self.suptitle if suptitle is None or suptitle == '' else suptitle
+
     def _apply_default(self, key, value, builtin):
         """Resolve a per-call plotting arg: an explicit ``value`` (not None) wins;
         else the stored ``self._plot_defaults[key]`` if set; else the method's own
@@ -11061,10 +11123,7 @@ class UnichartNotebook:
         if 'alpha' in updates:
             pd_updates['alpha'] = updates['alpha']  # also seeds histogram opacity
         if legend is not None:
-            if legend not in ('above', 'right', 'off'):
-                raise ValueError(
-                    f"legend must be 'above', 'right', or 'off', got {legend!r}")
-            pd_updates['legend'] = legend
+            pd_updates['legend'] = _check_legend(legend)
         for _name, _val in (('suppress_legends', suppress_legends),
                             ('legend_scroll', legend_scroll)):
             if _val is not None:
@@ -12887,8 +12946,7 @@ class UnichartNotebook:
 
         Only called from ``_enforce_plot_size``, so figures without a pinned
         size keep their previous geometry exactly."""
-        leg = fig.layout.legend
-        has_above = (leg.orientation == 'h' and leg.yref == 'container')
+        has_above = _has_above_legend(fig)
         rows = self._legend_row_estimate(fig) if has_above else 1
         top_margin, _, _ = self._top_space_for(fig, has_above, legend_rows=rows)
         # Plotly measures the rendered legend, whose rows run taller than the
@@ -12905,8 +12963,7 @@ class UnichartNotebook:
         top, now that the figure's final height is known. Their stored ``y``
         values are container *fractions*, so they only mean the intended offset
         at the height they were computed for."""
-        leg = fig.layout.legend
-        has_above = (leg.orientation == 'h' and leg.yref == 'container')
+        has_above = _has_above_legend(fig)
         _, title_pos, legend_pos = self._top_space_for(fig, has_above)
         if fig.layout.title.text:
             fig.update_layout(title=dict(y=title_pos['y']))
@@ -13051,7 +13108,7 @@ class UnichartNotebook:
         leg, m = fig.layout.legend, fig.layout.margin
         height = fig.layout.height or 800
         top = 100 if m.t is None else m.t
-        has_above = (leg.orientation == 'h' and leg.yref == 'container')
+        has_above = _has_above_legend(fig)
         delta = 0
         if has_above:
             # What has to fit above the plot: the legend, then the gap and
@@ -13155,6 +13212,16 @@ class UnichartNotebook:
         return (fig.layout.showlegend is not False and leg.orientation != 'h'
                 and (leg.x is None or leg.x >= 1))
 
+    @staticmethod
+    def _anchored_right_axis_px(fig):
+        """Width (px) the second y axis's labels take in the right margin
+        when it is anchored there (``plot_ymult`` or ``by='dataset_x'`` with
+        two variables), else None."""
+        ax = fig.layout.yaxis2 if 'yaxis2' in fig.to_plotly_json().get('layout', {}) else None
+        if ax is None or ax.side != 'right' or not ax.overlaying or ax.anchor == 'free':
+            return None
+        return _yaxis_content_px(fig, 'yaxis2')
+
     def _layout_right_yaxes(self, fig):
         """Space a multi-axis plot's right-hand y axes by what each one's tick
         labels and title actually need, once the style and font sizes are on
@@ -13167,6 +13234,15 @@ class UnichartNotebook:
             return fig
         slots, last_px = self._right_yaxis_slots(fig)
         if not slots:
+            # Just the anchored second axis: it needs no re-laying, but a
+            # right-hand legend has to clear its labels.
+            px = self._anchored_right_axis_px(fig)
+            if px and self._legend_right_of_plot(fig):
+                r = max(fig.layout.margin.r or 80, px + 160)
+                fig.update_layout(margin=dict(r=r))
+                m = fig.layout.margin
+                inner = (fig.layout.width or 1200) - (80 if m.l is None else m.l) - r
+                fig.update_layout(legend=dict(x=1 + (px + 10) / inner))
             return fig
         right_legend = self._legend_right_of_plot(fig)
         r = last_px + (160 if right_legend else 0)
@@ -13220,6 +13296,9 @@ class UnichartNotebook:
                     fig.update_layout(legend=dict(x=1 + (last_px + 10) / inner_w))
             else:
                 inner_w = self._pinned_inner_size(fig)[0]
+                px = self._anchored_right_axis_px(fig)
+                if px and self._legend_right_of_plot(fig):
+                    fig.update_layout(legend=dict(x=1 + (px + 10) / inner_w))
             fig.update_layout(width=inner_w + mv(m.l, 80) + mv(m.r, 80))
         top = self._pin_top_space(fig)
         if raw_h is not None:
@@ -13654,12 +13733,11 @@ class UnichartNotebook:
         # With the real suptitle, legend and subplot-title fonts now applied,
         # re-reserve the top band: _base_layout sized it for default fonts and
         # a guessed legend, with no room for the top row's subplot titles.
-        # Only where _base_layout set the top margin in the first place.
+        # Only where _base_layout set the top margin in the first place. With
+        # no suptitle and no legend above (suptitle=False, legend='off') this
+        # gives the band back, down to a small pad over the plot.
         if fig.layout.margin.t is not None:
-            leg = fig.layout.legend
-            if (fig.layout.title.text or _subplot_title_px(fig)
-                    or (leg.orientation == 'h' and leg.yref == 'container')):
-                self._reserve_top_band(fig)
+            self._reserve_top_band(fig)
 
         axes_title_size = self._font_size('axes_title_size')
         axes_tick_size = self._font_size('axes_tick_size')
@@ -13715,8 +13793,7 @@ class UnichartNotebook:
         (``_above_legend_height``) rather than ``_base_layout``'s row guess,
         so a legend that wraps further than guessed can't land on the subplot
         titles; capped at half the figure, where Plotly starts scrolling it."""
-        leg = fig.layout.legend
-        has_above = (leg.orientation == 'h' and leg.yref == 'container')
+        has_above = _has_above_legend(fig)
         legend_px = None
         if has_above:
             legend_px = min(self._above_legend_height(fig),
@@ -14293,7 +14370,11 @@ class UnichartNotebook:
             ``set_default_format(legend=)`` default):
             'above' - horizontal legend above the plot.
             'right' - vertical legend to the right of the plot.
-            'off'   - hide the legend.
+            'off'   - hide the legend, giving its room to the plot.
+        suptitle : str or False, optional
+            Figure title (default: the notebook's ``suptitle``, else one made
+            from the columns). ``False`` draws none and gives its room to the
+            plot; ``uc.suptitle = False`` does that for every plot.
         hspace, vspace : number or str, optional
             Gap between subplot columns / rows: pixels if 1 or more (``60``,
             ``'60px'``), a fraction of the plot area if below 1. Defaults to
@@ -14367,7 +14448,7 @@ class UnichartNotebook:
                 x=x,
                 y=y,
                 display_parms=self.display_parms,
-                suptitle=suptitle or self.suptitle,
+                suptitle=self._suptitle(suptitle),
                 figsize=figsize,
                 ncols=ncols,
                 nrows=nrows,
@@ -14399,7 +14480,7 @@ class UnichartNotebook:
                 'subplot_queries': subplot_queries,
                 'darkmode': self.darkmode,
                 'display_parms': self.display_parms,
-                'suptitle': suptitle or self.suptitle,
+                'suptitle': self._suptitle(suptitle),
                 'xlabel': self.x_label,
                 'ylabel': self.y_label,
                 'subplot_titles': subplot_titles,
@@ -14457,24 +14538,7 @@ class UnichartNotebook:
                 if y_rng and y_rng != 'auto':
                     fig.update_yaxes(range=y_rng, row=r, col=c)
 
-        if legend == 'off':
-            fig.update_layout(showlegend=False)
-        elif legend == 'right':
-            _top, _, _ = _top_space(suptitle or self.suptitle, figsize, False)
-            fig.update_layout(
-                showlegend=True,
-                # yref='paper' explicitly: update_layout merges, and an inherited
-                # container yref (from the above-legend default) parks this legend
-                # in the title band, where autoexpand takes it out of the plot area.
-                legend=dict(orientation='v', xanchor='left', x=1.02,
-                            yanchor='top', y=1, yref='paper'),
-                margin=dict(r=self._keep_right_margin(fig, 160), t=_top),
-            )
-        else:  # 'above' (default)
-            _legend, _top = _above_legend_layout(suptitle or self.suptitle, figsize)
-            fig.update_layout(legend=_legend,
-                              margin=dict(r=self._keep_right_margin(fig, 80),
-                                          t=_top))
+        self._place_legend(fig, legend, suptitle, figsize)
         return self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
     plot_defaults = _method_defaults_setter(
@@ -14583,7 +14647,7 @@ class UnichartNotebook:
             x=x, y=y_list,
             variable_formats=self.variable_formats,
             display_parms=self.display_parms,
-            suptitle=suptitle or self.suptitle,
+            suptitle=self._suptitle(suptitle),
             xlabel=self.x_label,
             darkmode=self.darkmode,
             figsize=figsize,
@@ -14780,7 +14844,7 @@ class UnichartNotebook:
             marginal_size=marginal_size, nbins=nbins, bin_size=bin_size,
             bin_start=bin_start, bin_end=bin_end, histnorm=histnorm, alpha=alpha,
             color=color, display_parms=self.display_parms,
-            suptitle=suptitle or self.suptitle, xlabel=self.x_label, ylabel=self.y_label,
+            suptitle=self._suptitle(suptitle), xlabel=self.x_label, ylabel=self.y_label,
             darkmode=self.darkmode, figsize=figsize, ncols=ncols, nrows=nrows,
             axis_limits=self.axis_limits, legend=legend, return_axes=True,
             variable_formats=self.variable_formats,
@@ -14814,24 +14878,7 @@ class UnichartNotebook:
         fig = self._apply_decorations(fig, x_list, y_list, 'vars', calc_ncols,
                                       plot_items, refs=refs)
 
-        if legend == 'off':
-            fig.update_layout(showlegend=False)
-        elif legend == 'right':
-            _top, _, _ = _top_space(suptitle or self.suptitle, figsize, False)
-            fig.update_layout(
-                showlegend=True,
-                # yref='paper' explicitly: update_layout merges, and an inherited
-                # container yref (from the above-legend default) parks this legend
-                # in the title band, where autoexpand takes it out of the plot area.
-                legend=dict(orientation='v', xanchor='left', x=1.02,
-                            yanchor='top', y=1, yref='paper'),
-                margin=dict(r=self._keep_right_margin(fig, 160), t=_top),
-            )
-        else:  # 'above' (default)
-            _legend, _top = _above_legend_layout(suptitle or self.suptitle, figsize)
-            fig.update_layout(legend=_legend,
-                              margin=dict(r=self._keep_right_margin(fig, 80),
-                                          t=_top))
+        self._place_legend(fig, legend, suptitle, figsize)
         return self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
     plot_marginal_defaults = _method_defaults_setter(
@@ -14845,7 +14892,7 @@ class UnichartNotebook:
     @_uses_method_defaults
     def bar(self, x=None, y=None, markers=None, by='vars', barmode=None, agg=None,
             color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-            hspace=None, vspace=None, overlay_sets=None, subplot_queries=None):
+            hspace=None, vspace=None, overlay_sets=None, subplot_queries=None, legend=None):
         """
         Bar chart: one bar per (dataset, ``x`` category), whose height is the
         ``agg`` of ``y`` over the rows in that category.
@@ -14888,7 +14935,12 @@ class UnichartNotebook:
             ``by='dataset_x'`` by set.
         suptitle, footer, figsize, ncols, nrows, suppress_legends
             The usual layout options. ``ncols``/``nrows`` do not apply to the
-            single-panel ``by='dataset_x'`` view.
+            single-panel ``by='dataset_x'`` view. ``suptitle=False`` draws no
+            suptitle and gives its room to the plot.
+        legend : {'above', 'right', 'off'}, optional
+            Legend placement, as in ``plot`` (default 'above', or the
+            ``set_default_format(legend=)`` default). 'off' hides it and
+            gives its room to the plot.
         overlay_sets : int, list, str, 'all', Dataset or dict, optional
             Dataset(s), by the usual selector, drawn as markers instead of
             bars, to compare the same ``y`` across sets; or a dict
@@ -15037,6 +15089,7 @@ class UnichartNotebook:
         agg = self._apply_default('agg', agg, 'mean')
         _resolve_agg(agg)                      # validate up front, before any drawing
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         ncols, nrows = self._resolve_grid(ncols, nrows)
         self._clear_last_fig()
 
@@ -15094,12 +15147,15 @@ class UnichartNotebook:
             fig = unibar_datasets_as_x(
                 list_of_datasets=self.sets, y=y_list, agg=agg, markers=markers,
                 variable_formats=self.variable_formats,         # <-- pass through
-                suptitle=suptitle or self.suptitle, figsize=figsize,
+                suptitle=self._suptitle(suptitle), figsize=figsize,
                 darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
                 subplot_queries=subplot_queries,
             )
             if fig:
                 fig = self._apply_decorations(fig, [], y_list, 'global', 1)
+                if fig is not None and legend != 'above':
+                    # 'above' is how the builders lay the legend out already.
+                    self._place_legend(fig, legend, suptitle, figsize)
                 fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
             return fig
 
@@ -15108,7 +15164,7 @@ class UnichartNotebook:
                 list_of_datasets=self.sets, x=x, y=y, markers=markers,
                 variable_formats=self.variable_formats,         # <-- pass through
                 barmode=barmode, agg=agg, categorical_x=categorical_x,
-                suptitle=suptitle or self.suptitle, xlabel=self.x_label, ylabel=self.y_label,
+                suptitle=self._suptitle(suptitle), xlabel=self.x_label, ylabel=self.y_label,
                 figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, return_axes=True,
                 overlay_sets=overlay_datasets, overlay_anchors=overlay_anchors,
@@ -15121,7 +15177,7 @@ class UnichartNotebook:
                 subplot_titles=subplot_titles, subplot_queries=subplot_queries,
                 variable_formats=self.variable_formats,         # <-- pass through
                 barmode=barmode, color=color, agg=agg, categorical_x=categorical_x,
-                suptitle=suptitle or self.suptitle, xlabel=self.x_label, ylabel=self.y_label,
+                suptitle=self._suptitle(suptitle), xlabel=self.x_label, ylabel=self.y_label,
                 figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, return_axes=True,
                 overlay_sets=overlay_datasets, overlay_anchors=overlay_anchors,
@@ -15168,6 +15224,9 @@ class UnichartNotebook:
             dec_items = [(x, yi) for yi in panel_y] if dec_mode == 'vars' else None
             fig = self._apply_decorations(fig, [], y_list, dec_mode, calc_ncols, dec_items)
 
+            if fig is not None and legend != 'above':
+                # 'above' is how the builders lay the legend out already.
+                self._place_legend(fig, legend, suptitle, figsize)
             fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
         return fig
@@ -15180,18 +15239,28 @@ class UnichartNotebook:
     @_uses_method_defaults
     def box(self, x=None, y=None, by='vars', boxmode=None, points=None, notched=False,
                 color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-                hspace=None, vspace=None):
+                hspace=None, vspace=None, legend=None):
         """
         Unified interface for Box Plots.
 
         `boxmode` (default 'group'), `points` (default 'outliers') and
         `suppress_legends` (default False) fall back to the `set_default_format`
         defaults when not passed.
+
+        Parameters
+        ----------
+        legend : {'above', 'right', 'off'}, optional
+            Legend placement, as in ``plot`` (default 'above', or the
+            ``set_default_format(legend=)`` default). 'off' hides it and
+            gives its room to the plot.
+        suptitle : str or False, optional
+            ``False`` draws no suptitle and gives its room to the plot.
         """
         if figsize is None: figsize = self.figsize
         boxmode = self._apply_default('boxmode', boxmode, 'group')
         points = self._apply_default('points', points, 'outliers')
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         ncols, nrows = self._resolve_grid(ncols, nrows)
         self._clear_last_fig()
 
@@ -15206,15 +15275,18 @@ class UnichartNotebook:
             fig = unibox_datasets_as_x(
                 list_of_datasets=self.sets, y=y_list, boxmode=boxmode,
                 points=points, notched=notched, variable_formats=self.variable_formats,
-                suptitle=suptitle or self.suptitle,
+                suptitle=self._suptitle(suptitle),
                 figsize=figsize, darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True
             )
             if fig:
                 fig = self._apply_decorations(fig, [], y_list, 'global', 1)
-                _legend, _top = _above_legend_layout(suptitle or self.suptitle, figsize)
+                _legend, _top = _above_legend_layout(self._suptitle(suptitle), figsize)
                 fig.update_layout(legend=_legend,
                               margin=dict(r=self._keep_right_margin(fig, 80),
                                           t=_top))
+                if fig is not None and legend != 'above':
+                    # 'above' is how the builders lay the legend out already.
+                    self._place_legend(fig, legend, suptitle, figsize)
                 fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
             return fig
 
@@ -15224,7 +15296,7 @@ class UnichartNotebook:
             fig = unibox_per_dataset(
                 list_of_datasets=self.sets, x=x, y=y, boxmode=boxmode,
                 points=points, notched=notched,
-                suptitle=suptitle or self.suptitle, figsize=figsize, ncols=ncols, nrows=nrows,
+                suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, y_lim=y_limit, return_axes=True,
                 **self._spacing_kwargs(hspace, vspace),
             )
@@ -15232,7 +15304,7 @@ class UnichartNotebook:
             fig = unibox(
                 list_of_datasets=self.sets, x=x, y=y, boxmode=boxmode,
                 points=points, notched=notched, color=color,
-                suptitle=suptitle or self.suptitle, figsize=figsize, ncols=ncols, nrows=nrows,
+                suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, y_lim=None, return_axes=True,
                 **self._spacing_kwargs(hspace, vspace),
             )
@@ -15255,10 +15327,13 @@ class UnichartNotebook:
                 _nc = max(1, _calc_grid(len(y_list), nrows, ncols)[1])
                 fig = self._apply_decorations(fig, [], y_list, 'vars', _nc,
                                               [(x, yi) for yi in y_list])
-            _legend, _top = _above_legend_layout(suptitle or self.suptitle, figsize)
+            _legend, _top = _above_legend_layout(self._suptitle(suptitle), figsize)
             fig.update_layout(legend=_legend,
                               margin=dict(r=self._keep_right_margin(fig, 80),
                                           t=_top))
+            if fig is not None and legend != 'above':
+                # 'above' is how the builders lay the legend out already.
+                self._place_legend(fig, legend, suptitle, figsize)
             fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
         return fig
@@ -15273,13 +15348,22 @@ class UnichartNotebook:
                     bin_size=None, bin_start=None, bin_end=None,
                     histnorm=None, barmode=None, alpha=None,
                     color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-                    opacity=None, hspace=None, vspace=None):
+                    opacity=None, hspace=None, vspace=None, legend=None):
         """
         Unified interface for Histograms.
 
         `histfunc` (default 'sum'), `histnorm` (default ''), `barmode`
         (default 'overlay'), `alpha` (default 0.7) and `suppress_legends`
         (default False) fall back to the `set_default_format` defaults when not passed.
+
+        Parameters
+        ----------
+        legend : {'above', 'right', 'off'}, optional
+            Legend placement, as in ``plot`` (default 'above', or the
+            ``set_default_format(legend=)`` default). 'off' hides it and
+            gives its room to the plot.
+        suptitle : str or False, optional
+            ``False`` draws no suptitle and gives its room to the plot.
         """
         if figsize is None: figsize = self.figsize
         if opacity is not None:
@@ -15292,6 +15376,7 @@ class UnichartNotebook:
         barmode = self._apply_default('barmode', barmode, 'overlay')
         alpha = self._apply_default('alpha', alpha, 0.7)
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         ncols, nrows = self._resolve_grid(ncols, nrows)
         self._clear_last_fig()
 
@@ -15313,7 +15398,7 @@ class UnichartNotebook:
                 bin_size=bin_size, bin_start=bin_start, bin_end=bin_end,
                 histnorm=histnorm, barmode=barmode, alpha=alpha,
                 variable_formats=self.variable_formats, color=color,
-                suptitle=suptitle or self.suptitle, figsize=figsize, ncols=ncols, nrows=nrows,
+                suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, x_lim=limit, return_axes=True,
                 **self._spacing_kwargs(hspace, vspace),
             )
@@ -15324,7 +15409,7 @@ class UnichartNotebook:
                 list_of_datasets=self.sets, x=x, y=y, histfunc=histfunc, nbins=nbins,
                 bin_size=bin_size, bin_start=bin_start, bin_end=bin_end,
                 histnorm=histnorm, barmode=barmode, alpha=alpha, color=color,
-                suptitle=suptitle or self.suptitle, figsize=figsize, ncols=ncols, nrows=nrows,
+                suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, x_lim=limit, return_axes=True,
                 **self._spacing_kwargs(hspace, vspace),
             )
@@ -15333,6 +15418,9 @@ class UnichartNotebook:
                 fig = self._apply_decorations(fig, x_list, [], 'vars', _nc,
                                               [(xi, None) for xi in x_list])
 
+        if fig is not None and legend != 'above':
+            # 'above' is how the builders lay the legend out already.
+            self._place_legend(fig, legend, suptitle, figsize)
         return self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
     histogram_defaults = _method_defaults_setter(histogram, "nbins=40, histnorm='percent'")
@@ -15345,7 +15433,8 @@ class UnichartNotebook:
                     colorscale=None, interpolate=True, interp_res=100, interp_method='linear',
                     ncontours=None, overlay_sets=None,
                     suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-                    hspace=None, vspace=None, color=None, linestyle=None, linewidth=None):
+                    hspace=None, vspace=None, color=None, linestyle=None, linewidth=None,
+                    legend=None):
         """
         Unified interface for Contour Plots.
 
@@ -15375,9 +15464,14 @@ class UnichartNotebook:
 
         ``suppress_legends`` (default False) falls back to the
         ``set_default_format`` default when not passed.
+
+        ``legend`` ('above', 'right' or 'off') places the legend as in
+        ``plot``; 'off' gives its room to the plot, as ``suptitle=False``
+        does the suptitle's.
         """
         if figsize is None: figsize = self.figsize
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         ncols, nrows = self._resolve_grid(ncols, nrows)
         self._clear_last_fig()
 
@@ -15406,7 +15500,7 @@ class UnichartNotebook:
                 contours_coloring=contours_coloring, colorscale=colorscale,
                 interpolate=interpolate, interp_res=interp_res, interp_method=interp_method,
                 ncontours=ncontours, overlay_datasets=overlay_datasets,
-                suptitle=suptitle or self.suptitle, figsize=figsize, ncols=ncols, nrows=nrows,
+                suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
                 color=color, linestyle=linestyle, linewidth=linewidth,
                 **self._spacing_kwargs(hspace, vspace),
@@ -15417,7 +15511,7 @@ class UnichartNotebook:
                 contours_coloring=contours_coloring, colorscale=colorscale,
                 interpolate=interpolate, interp_res=interp_res, interp_method=interp_method,
                 ncontours=ncontours, overlay_datasets=overlay_datasets,
-                suptitle=suptitle or self.suptitle, figsize=figsize, ncols=ncols, nrows=nrows,
+                suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
                 color=color, linestyle=linestyle, linewidth=linewidth,
                 **self._spacing_kwargs(hspace, vspace),
@@ -15435,6 +15529,9 @@ class UnichartNotebook:
                                               highlight_layer='above')
             if limit_x: fig.update_xaxes(range=limit_x)
             if limit_y: fig.update_yaxes(range=limit_y)
+            if fig is not None and legend != 'above':
+                # 'above' is how the builders lay the legend out already.
+                self._place_legend(fig, legend, suptitle, figsize)
             fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
         return fig
@@ -15631,7 +15728,7 @@ class UnichartNotebook:
 
         common = dict(
             thetaunit=thetaunit, direction=direction, rotation=rotation, hole=hole,
-            suptitle=suptitle or self.suptitle, darkmode=self.darkmode, legend=legend,
+            suptitle=self._suptitle(suptitle), darkmode=self.darkmode, legend=legend,
             figsize=figsize, ncols=ncols, nrows=nrows, axis_limits=self.axis_limits,
             return_axes=True, **self._spacing_kwargs(hspace, vspace),
         )
@@ -15672,22 +15769,7 @@ class UnichartNotebook:
         fig = self._apply_polar_decorations(fig, cells,
                                             highlight_layer='above' if contour else 'below')
 
-        if legend == 'off':
-            fig.update_layout(showlegend=False)
-        elif legend == 'right':
-            _top, _, _ = _top_space(suptitle or self.suptitle, figsize, False)
-            fig.update_layout(
-                showlegend=True,
-                # yref='paper' explicitly: see plot().
-                legend=dict(orientation='v', xanchor='left', x=1.02,
-                            yanchor='top', y=1, yref='paper'),
-                margin=dict(r=self._keep_right_margin(fig, 160), t=_top),
-            )
-        else:  # 'above' (default)
-            _legend, _top = _above_legend_layout(suptitle or self.suptitle, figsize)
-            fig.update_layout(legend=_legend,
-                              margin=dict(r=self._keep_right_margin(fig, 80),
-                                          t=_top))
+        self._place_legend(fig, legend, suptitle, figsize)
         return self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
     polar_defaults = _method_defaults_setter(
