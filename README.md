@@ -177,7 +177,7 @@ All plotting methods return an interactive Plotly `go.Figure` (cached in
 | `plot(x, y, by=...)` | Line / scatter. `by='vars'` = one subplot per Y variable (default); `by='sets'` = one subplot per dataset; `by='ymult'` = single plot with multiple Y axes. |
 | `plot_ymult(x, y)` | One plot, multiple stacked/overlaid Y axes for differently-scaled variables. |
 | `plot_marginal(x, y, marginal=)` | Scatter with marginal distribution strips: `x`'s distribution above the plot, `y`'s to its right (`'histogram'` default, or `'box'`, `'violin'`, `'rug'`, `'kde'`; `marginal_x`/`marginal_y` set one side or drop it with `False`). Also `plot(x, y, by='marginal')`. |
-| `bar(x, y, barmode=, agg=, overlay_sets=)` | Bar charts: one bar per dataset and `x` category, height = `agg` of `y` over that category's rows (`'mean'` default; any pandas reducer name, a callable, or `agg=False` for pre-reduced rows). Grouped or stacked; hover shows the reducer and row count. `overlay_sets` draws other datasets' values of the same `y` as markers over the bars; a dict (`{0: 1, 3: 2}`) pairs each with particular bar sets. |
+| `bar(x, y, barmode=, agg=, overlay_sets=, subplot_queries=)` | Bar charts: one bar per dataset and `x` category, height = `agg` of `y` over that category's rows (`'mean'` default; any pandas reducer name, a callable, or `agg=False` for pre-reduced rows). Grouped or stacked; hover shows the reducer and row count. `overlay_sets` draws other datasets' values of the same `y` as markers over the bars; a dict (`{0: 1, 3: 2}`) pairs each with particular bar sets. `subplot_queries` gives each subplot (or, with `by='dataset_x'`, each group of datasets) a query of its own. `by='dataset_x'` puts the datasets on x, in their own colors, with a fill pattern and y-axis per variable. |
 | `box(x, y, points=, notched=)` | Box / distribution plots. |
 | `histogram(x, histfunc=, nbins=)` | Histograms with configurable binning and normalization. |
 | `contour(x, y, z, overlay_sets=)` | Filled/line contour maps from scattered data, with optional scatter overlays. |
@@ -190,6 +190,7 @@ uc.plot_marginal(x='rpm', y='torque', marginal='kde')
 uc.bar(x='config', y='efficiency', barmode='group', agg='mean')
 uc.bar(x='config', y='efficiency', overlay_sets=[1, 2])   # sets 1, 2 as markers
 uc.bar(x='config', y='efficiency', overlay_sets={0: 1, 3: 2})  # 1 on 0's bars, 2 on 3's
+uc.bar(x='config', y='efficiency', subplot_queries=['rpm < 3000', 'rpm >= 3000'])
 uc.histogram(x='error', nbins=40, histnorm='probability')
 uc.contour(x='rpm', y='torque', z='efficiency', overlay_sets=[1, 2])
 uc.polar(x='angle', y='spl', direction='clockwise')
@@ -414,12 +415,17 @@ uc.var_format(['CHT1', 'CHT2'], reset=True)           # drop all their overrides
   rows where it can).
   `parms=['x', 'y']` whitelists the columns embedded (plotted, query and hue
   columns are always kept) so a wide table doesn't bloat the file.
-- `save_session(path)` / `load_session(path)` — the same session as a
-  standalone `.json` (file references or embedded rows, `embed_data=`; the
-  same `parms=` whitelist applies to embedded sets, and it likewise keeps the
-  columns the recorded plot needs). A `.json` session records the last plotting
-  call just as a PNG does, so `load_session` brings the figure back with the
-  data; pass `replay=False` for the data and formatting alone. A call that
+- `save_session(path)` / `load_session(path)` — a session as a standalone
+  `.json`. By default it is **formatting only**: each set's formatting
+  dictionary with its title, query, select flag and order, plus the
+  notebook-level formatting — no rows and no file paths. Load the data, then
+  `load_session` puts the formatting back on the loaded sets, matched by index.
+  `data=` ties the data in so the file reloads on its own: `'link'` stores file
+  references, `'embed'` the rows themselves, `True` references where it can and
+  rows where it can't (the same `parms=` whitelist applies to embedded sets,
+  and it likewise keeps the columns the recorded plot needs). A session records
+  the last plotting call just as a PNG does, so `load_session` brings the
+  figure back too; pass `replay=False` for the formatting alone. A call that
   won't replay — a `figsize` JSON could only store as text, say — warns and
   leaves everything else restored.
 
@@ -464,6 +470,9 @@ cycle, and **viridis** for contours and hue-colored scatters.
 uc.line('rpm', level=5000, color='red', linestyle='--')  # reference line
 uc.highlight('time', (10, 20), color='yellow', alpha=0.2) # shaded band
 uc.scale('pressure', (0, 100))                            # fix an axis range
+uc.get_scales()                                           # {'pressure': (0, 100)}
+uc.scale({'pressure': (0, 100), 'rpm': 'reset'})         # several at once; takes get_scales()' dict
+uc.freeze_scales()                                        # keep the last plot's ranges for later plots
 uc.suptitle = 'Overview'; uc.footer = 'source: rig A'      # figure text
 ```
 
@@ -815,7 +824,8 @@ sheet reads the way the library does, and `uc` covers everything else:
 - Dropping a file loads it through a visible `uc.load(...)` command, so the
   transcript is a real record of the session. Drop a **saved session** —
   `.json` or a `save_png(..., embed_session='all')` image — and it restores
-  through an equally visible `uc.load_session(...)`, bringing its datasets, formatting and plot back. The
+  through an equally visible `uc.load_session(...)`, bringing its formatting and plot back
+  (and its datasets, when it was saved with them). The
   file's contents decide, not its extension, so a data `.json` still loads as
   data.
 - Drop a file of a type unichart can't read and a reader for it is staged in
@@ -860,14 +870,17 @@ unichart runs.csv --html board.html     # write a static board instead of servin
 
 A `FILE` can also be a **saved session** — a `.json` from `save_session`, or a
 PNG from `save_png(..., embed_session='all')`, which carries its session in a
-metadata chunk. Those are restored rather than read as data, so the datasets,
-queries, formatting *and the plot* come back:
+metadata chunk. Those are restored rather than read as data. A session holds
+formatting by default — queries, styling *and the plot* — and goes on top of
+the data files on the line; one saved with its data (`--session-data`, the
+board's **💾 save session**, an embedded PNG) brings the datasets back as well:
 
 ```bash
+unichart runs.csv board.json            # data first, then the session on top
 unichart plot.png                       # reopen the plot that PNG came from
 unichart board.json --info              # inspect a session without serving
-unichart runs.csv board.json            # data first, then the session on top
 unichart runs.csv --panel plot:time:temp --save-session board.json
+unichart runs.csv --save-session board.json --session-data embed
 ```
 
 Any other file type needs a reader, a Python function that takes the file's
@@ -946,7 +959,8 @@ app* (in the ⋮ menu) writes a real launcher entry carrying the unichart icon,
 and starting the board from it gets you the icon everywhere.
 
 Other flags: `--title`, `--port`, `--no-browser` (serve without opening a
-browser — headless or remote hosts), `--save-session`, and `--version`;
+browser — headless or remote hosts), `--save-session` (with `--session-data`
+to tie the data in), and `--version`;
 `--ncols` `--width` `--height` apply to `--html`, and `--dark` to `--html` and
 to a session's stored theme (the terminal board's own chrome is always dark).
 `unichart --help` lists them all.

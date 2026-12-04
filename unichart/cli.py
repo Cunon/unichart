@@ -14,12 +14,15 @@ session::
 
 A FILE can also be a saved session — a ``.json`` from ``uc.save_session`` or a
 PNG from ``uc.save_png(..., embed_session='all')``, which carries its session
-in a metadata chunk. Those are restored rather than read as data, bringing back
-the datasets, the queries, the formatting and the plot itself::
+in a metadata chunk. Those are restored rather than read as data. A session is
+formatting by default — queries, styling and the plot call — and goes on top of
+the data files on the line; one saved with its data brings the datasets too::
 
+    unichart runs.csv board.json          # the data, then its saved formatting
     unichart plot.png                     # reopen the plot that PNG came from
     unichart board.json --info            # inspect a session without serving
     unichart runs.csv --panel plot:time:temp --save-session board.json
+    unichart runs.csv --save-session board.json --session-data embed
 
 Any other file type needs a reader: a Python function that takes the file's
 path and returns a DataFrame. Name one with ``--reader``, or just open the
@@ -576,6 +579,13 @@ def build_parser():
                      help='write a session file to PATH and exit, instead of '
                           'serving. Any --panel is drawn first, so the session '
                           'reopens on that plot')
+    out.add_argument('--session-data', choices=['link', 'auto', 'embed'],
+                     dest='session_data',
+                     help="--save-session only: tie the data into the session, "
+                          "which otherwise holds formatting alone. 'link' "
+                          "stores file references, 'embed' the rows "
+                          "themselves, 'auto' references where it can and "
+                          "rows where it can't")
     out.add_argument('--embed-js', default='cdn',
                      choices=['cdn', 'inline', 'directory'], dest='embed_js',
                      help="--html only: how to include plotly.js. 'cdn' "
@@ -624,9 +634,10 @@ def _split_files(args):
             data.append(name)
 
     # --combine / --set-col / --name-col / --reader describe how to read a
-    # data file. A session already records how its sets were built, so with
-    # nothing else on the line these flags have nothing to act on — say so
-    # rather than accepting them and quietly doing nothing.
+    # data file. A session is never read that way — it formats sets that are
+    # loaded, or rebuilds its own from what it recorded — so with nothing else
+    # on the line these flags have nothing to act on. Say so rather than
+    # accepting them and quietly doing nothing.
     if sessions and not data:
         for flag, value in (('--combine', args.combine),
                             ('--set-col', args.set_col),
@@ -884,7 +895,8 @@ def main(argv=None):
             if not uc.sets:
                 raise CliError('--save-session needs data: pass at least one FILE')
             _draw_panels(uc, panels)
-            uc.save_session(args.save_session)
+            uc.save_session(args.save_session,
+                            data=args.session_data or False)
             return 0
 
         if args.html:

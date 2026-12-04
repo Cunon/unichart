@@ -999,6 +999,80 @@ def _subplot_refs(row, col, ncols):
     yref = 'y' if idx == 1 else f'y{idx}'
     return xref, yref
 
+
+# -----------------------------------------------------------------------------
+# Axis -> parameter map (see UnichartNotebook.freeze_scales)
+# -----------------------------------------------------------------------------
+# The plot methods tag each figure with the parameter shown on each of its
+# Cartesian axes, keyed by layout name ('xaxis', 'yaxis3', ...), so
+# freeze_scales can read the drawn ranges back without guessing from axis
+# titles (which xlabel/ylabel rename, and which some axes don't have). Axes
+# with no parameter (a histogram's count axis, a marginal strip's density
+# axis) are left out. Polar and table figures carry no map.
+_AXIS_PARAMS_ATTR = '_uc_axis_params'
+
+
+def _ref_axis_key(ref):
+    """An axis reference as its layout key: ``'x'`` -> ``'xaxis'``,
+    ``'y3'`` -> ``'yaxis3'``."""
+    return f'{ref[0]}axis{ref[1:]}'
+
+
+def _layout_axis_keys(fig, letter):
+    """The layout keys of ``fig``'s ``letter`` ('x' or 'y') axes, in order;
+    ``['xaxis']`` / ``['yaxis']`` for a figure that never named one."""
+    keys = [k for k in fig.layout.to_plotly_json() if re.fullmatch(rf'{letter}axis\d*', k)]
+    return sorted(keys, key=lambda k: int(k[5:] or 1)) or [f'{letter}axis']
+
+
+def _tidy_range(lo, hi):
+    """``(lo, hi)`` as floats rounded to about five significant digits of the
+    span: readable when printed, and well inside a pixel when drawn."""
+    lo, hi = float(lo), float(hi)
+    span = abs(hi - lo)
+    if not span or not np.isfinite(span):
+        return (lo, hi)
+    digits = max(0, 4 - int(np.floor(np.log10(span))))
+    return (round(lo, digits), round(hi, digits))
+
+
+def _axis_extent_from_traces(fig, key):
+    """Approximate the range Plotly autoranges ``fig``'s ``key`` axis to:
+    the extent of the values its traces put on that axis, padded 5% a side
+    as Plotly pads markers and boxes. Bars reach to 0, with no pad on that
+    side; contours and histograms (which Plotly fits to the grid / bins)
+    aren't padded. Returns None when the axis holds no numeric values
+    (categories, dates, or nothing drawn)."""
+    letter, ref = key[0], key[0] + key[5:]
+    vals, has_bar, padded = [], False, False
+    for tr in fig.data:
+        try:
+            on = getattr(tr, f'{letter}axis') or letter
+        except AttributeError:      # polar, table: no Cartesian axes
+            continue
+        if on != ref or tr.visible is False:
+            continue
+        data = getattr(tr, letter, None)
+        if data is None:
+            continue
+        raw = pd.Series(np.asarray(data, dtype=object).ravel())
+        arr = pd.to_numeric(raw, errors='coerce')
+        if arr.notna().sum() < raw.notna().sum():
+            return None             # some values aren't numbers: not a numeric axis
+        arr = arr.dropna()
+        if len(arr):
+            vals += [float(arr.min()), float(arr.max())]
+        has_bar = has_bar or tr.type == 'bar'
+        padded = padded or tr.type not in ('contour', 'heatmap', 'histogram')
+    if not vals:
+        return None
+    lo, hi = min(vals), max(vals)
+    if has_bar:
+        lo, hi = min(lo, 0.0), max(hi, 0.0)
+    pad = ((hi - lo) * 0.05 or (abs(lo) * 0.05 or 0.5)) if padded else 0.0
+    return (lo if (has_bar and lo == 0) else lo - pad,
+            hi if (has_bar and hi == 0) else hi + pad)
+
 # -----------------------------------------------------------------------------
 # Reference-line labels (see UnichartNotebook.line)
 # -----------------------------------------------------------------------------
@@ -1688,17 +1762,22 @@ def _whisker_stem_kw(x, values, bar_values, color, alpha, dash, width):
                 opacity=alpha, hoverinfo='skip', showlegend=False)
 
 
-def _overlay_set_frames(overlay_sets, x, y_list, agg_func):
+def _overlay_set_frames(overlay_sets, x, y_list, agg_func, query=None, rows=None):
     """``(dataset, values, counts)`` per bar-chart overlay set (``bar(...,
     overlay_sets=)``), in draw order: each set's ``y`` columns reduced per
     ``x`` category exactly as its bars would be (see ``_bar_frame``), so the
-    marker is the value the set's bar would have had. Sets without ``x`` are
-    skipped."""
+    marker is the value the set's bar would have had. ``query`` (a panel's
+    ``subplot_queries`` entry, run through the ``_PanelRows`` ``rows``)
+    narrows the rows first, as it does the bars'. Sets without ``x``, or
+    that can't evaluate ``query`` or have no rows matching it, are skipped."""
+    rows = rows or _PanelRows()
     frames = []
     for ds in _in_draw_order(overlay_sets or ()):
         if x not in ds.columns:
             continue
-        df = ds.cols([c for c in dict.fromkeys([x] + y_list) if c in ds.columns])
+        df = rows.frame(ds, [x] + y_list, query)
+        if df is None or df.empty:
+            continue
         df, n_df = _bar_frame(df, x, list(df.columns), agg_func)
         frames.append((ds, df, n_df))
     return frames
@@ -3548,7 +3627,7 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
            suptitle=None, xlabel=None, ylabel=None, subplot_titles=None,
            darkmode=False, figsize=(12, 8), ncols=None, nrows=None,
            y_lim=None, return_axes=False, hspace=None, vspace=None, spacing_ref=None,
-           overlay_sets=None, overlay_anchors=None):
+           overlay_sets=None, overlay_anchors=None, subplot_queries=None):
     """
     Grouped Bar Chart. Subplots are organized by Y-variable.
 
@@ -3559,10 +3638,16 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
     x-axis as categories (evenly spaced bars even for numeric x).
 
     ``markers`` overlay columns pair positionally with the y variables — the
-    i-th marker column draws on the i-th y variable's subplot, attached to
-    that variable's bars (extras fall back to the first subplot). Pairing
-    keeps a high-valued limit column from stretching the y-scale of
-    unrelated subplots.
+    i-th marker column draws on the subplot(s) of the i-th y variable,
+    attached to that variable's bars (extras fall back to the first).
+    Pairing keeps a high-valued limit column from stretching the y-scale of
+    unrelated subplots. A variable filling several subplots (one per
+    ``subplot_queries`` entry) gets its marker columns on each.
+
+    ``subplot_queries`` gives one query string (or None) per subplot: each
+    set's rows are narrowed by it before they are reduced, overlay sets'
+    included. A set that can't evaluate a subplot's query sits it out; a
+    query no set can evaluate raises.
 
     The x-axis title appears only on each column's bottom-most panel. By
     default each panel names its own variable on the y-axis (no subplot
@@ -3583,10 +3668,29 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
     agg_func, agg_name = _resolve_agg(agg)
     n_y = len(y_list)
     nrows, ncols = _calc_grid(n_y, nrows, ncols)
+    panel_queries = list(subplot_queries or [None] * n_y)
+    if len(panel_queries) != n_y:
+        raise ValueError(f"subplot_queries has {len(panel_queries)} entries for "
+                         f"{n_y} subplots; give one per subplot.")
+    rows = _PanelRows()
+    # Marker column -> the panels it draws on: those of its paired variable
+    # (the i-th distinct y; extras pair with the first).
+    y_vars = list(dict.fromkeys(y_list))
+    marker_panels = [
+        (m_idx, m_col, [p for p, yi in enumerate(y_list)
+                        if yi == y_vars[m_idx if m_idx < len(y_vars) else 0]])
+        for m_idx, m_col in enumerate(markers_list)]
     overlay_ids = {id(d) for d in overlay_sets or ()}
     active_ds = _in_draw_order(d for d in list_of_datasets
                                if d.select and id(d) not in overlay_ids)
-    overlay_frames = _overlay_set_frames(overlay_sets, x, y_list, agg_func)
+    # Overlay sets' reduced frames per distinct panel query:
+    # {query: {id(set): (set, values, counts)}}.
+    overlay_frames = {
+        q: {id(d): (d, df, n_df) for d, df, n_df in
+            _overlay_set_frames(overlay_sets, x, y_vars, agg_func, q, rows)}
+        for q in dict.fromkeys(panel_queries)}
+    overlay_listed = {id(d): d for frames in overlay_frames.values()
+                      for d, _, _ in frames.values()}
 
     # Expected legend entries, for row estimation: one bar entry per set, one
     # figure-wide entry per styled marker column, one per (set, column) for
@@ -3598,7 +3702,7 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
             legend_names.append(m_col)
         else:
             legend_names += [f"{d.index}: {d.title} — {m_col}" for d in active_ds]
-    legend_names += [f"{d.index}: {d.title}" for d, _, _ in overlay_frames]
+    legend_names += [f"{d.index}: {d.title}" for d in overlay_listed.values()]
 
     fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles,
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
@@ -3625,19 +3729,26 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
     # the traces interleave.
     bar_legend_shown = set()
     marker_legend_shown = set()
-    bar_frames = {}                     # id(bar set) -> its reduced frame
+    bar_frames = {}                     # (id(bar set), query) -> its reduced frame
 
     for ds in active_ds:
         if x not in ds.columns: continue
-        df = ds.cols([c for c in dict.fromkeys([x] + y_list + markers_list)
-                      if c in ds.columns])
-        df, n_df = _bar_frame(df, x, list(df.columns), agg_func)
-        bar_frames[id(ds)] = df         # overlay-set whiskers stem to these bars
         offset_group = f"set_{ds.index}"
+        # The set's reduced frame per distinct panel query (None: it sits
+        # those panels out — no rows match, or it can't evaluate the query).
+        frames = {}
+        for q in dict.fromkeys(panel_queries):
+            df = rows.frame(ds, [x] + y_list + markers_list, q)
+            if df is None or df.empty:
+                frames[q] = (None, None)
+                continue
+            frames[q] = _bar_frame(df, x, list(df.columns), agg_func)
+            bar_frames[(id(ds), q)] = frames[q][0]  # overlay-set whiskers stem to these
 
         for idx_y, yi in enumerate(y_list):
             row, col = (idx_y // ncols) + 1, (idx_y % ncols) + 1
-            if yi not in df.columns: continue
+            df, n_df = frames[panel_queries[idx_y]]
+            if df is None or yi not in df.columns: continue
 
             show_bar = ds.index not in bar_legend_shown
             if show_bar:
@@ -3647,8 +3758,10 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
                 name=f"{ds.index}: {ds.title}",
                 legendgroup=f"group_{ds.index}",
                 legendrank=1000 + ds.index,
-                offsetgroup=offset_group,
-                alignmentgroup="bars",
+                # Distinct offsetgroups put the sets side by side, whatever
+                # the layout's barmode says, so only a grouped chart gets them.
+                **({'offsetgroup': offset_group, 'alignmentgroup': "bars"}
+                   if barmode == 'group' else {}),
                 marker_color=ds.color if not color else color,
                 opacity=ds.alpha,
                 showlegend=show_bar,
@@ -3659,14 +3772,8 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
             ), row=row, col=col)
 
         # Overlay columns: positional pairing (see docstring). Each column is
-        # drawn once per set, on its paired subplot only.
-        for m_idx, m_col in enumerate(markers_list):
-            if m_col not in df.columns: continue
-            anchor_idx = m_idx if m_idx < n_y else 0
-            anchor_y = y_list[anchor_idx]
-            if anchor_y not in df.columns: continue
-            row, col = (anchor_idx // ncols) + 1, (anchor_idx % ncols) + 1
-
+        # drawn once per set on each of its paired variable's subplots.
+        for m_idx, m_col, m_panels in marker_panels:
             var_fmt = variable_formats.get(m_col, {})
             styled = bool(var_fmt)              # styled = has any var_format override
 
@@ -3691,42 +3798,49 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
                 trace_name = f"{ds.index}: {ds.title} — {m_col}"
                 legend_group = f"group_{ds.index}"
                 legend_rank = 1000 + ds.index
-            show = legend_key not in marker_legend_shown
-            if show:
-                marker_legend_shown.add(legend_key)
 
-            fig.add_trace(go.Scatter(
-                x=df[x], y=df[m_col],
-                mode='markers',
-                name=trace_name,
-                legendgroup=legend_group,
-                legendrank=legend_rank,
-                offsetgroup=offset_group,
-                alignmentgroup="bars",
-                **_overlay_marker_kw(m_style, m_symbol, m_color, m_size,
-                                     m_alpha, edge_default,
-                                     values=df[m_col], bar_values=df[anchor_y],
-                                     stem_dash=m_dash, stem_width=m_lw),
-                showlegend=show,
-                customdata=None if n_df is None else n_df[m_col],
-                hovertemplate=(f"<b>{ds.title}</b><br>{x}: %{{x}}<br>"
-                               f"{_agg_hover(agg_name, m_col, n_df, ds.sig_figs, ds.decimals)}"
-                               f"<extra></extra>")
-            ), row=row, col=col)
+            for p in m_panels:
+                df, n_df = frames[panel_queries[p]]
+                anchor_y = y_list[p]
+                if df is None or m_col not in df.columns or anchor_y not in df.columns:
+                    continue
+                row, col = (p // ncols) + 1, (p % ncols) + 1
+                show = legend_key not in marker_legend_shown
+                if show:
+                    marker_legend_shown.add(legend_key)
 
-            # Dashed stems can't ride on the marker trace's error bars
-            # (always solid), so they get a companion line trace tied to
-            # the same legend group.
-            if m_style == 'whisker' and m_dash and m_dash != 'solid':
                 fig.add_trace(go.Scatter(
-                    name=f"{trace_name} (stem)",
+                    x=df[x], y=df[m_col],
+                    mode='markers',
+                    name=trace_name,
                     legendgroup=legend_group,
                     legendrank=legend_rank,
                     offsetgroup=offset_group,
                     alignmentgroup="bars",
-                    **_whisker_stem_kw(df[x], df[m_col], df[anchor_y],
-                                       m_color, m_alpha, m_dash, m_lw),
+                    **_overlay_marker_kw(m_style, m_symbol, m_color, m_size,
+                                         m_alpha, edge_default,
+                                         values=df[m_col], bar_values=df[anchor_y],
+                                         stem_dash=m_dash, stem_width=m_lw),
+                    showlegend=show,
+                    customdata=None if n_df is None else n_df[m_col],
+                    hovertemplate=(f"<b>{ds.title}</b><br>{x}: %{{x}}<br>"
+                                   f"{_agg_hover(agg_name, m_col, n_df, ds.sig_figs, ds.decimals)}"
+                                   f"<extra></extra>")
                 ), row=row, col=col)
+
+                # Dashed stems can't ride on the marker trace's error bars
+                # (always solid), so they get a companion line trace tied to
+                # the same legend group.
+                if m_style == 'whisker' and m_dash and m_dash != 'solid':
+                    fig.add_trace(go.Scatter(
+                        name=f"{trace_name} (stem)",
+                        legendgroup=legend_group,
+                        legendrank=legend_rank,
+                        offsetgroup=offset_group,
+                        alignmentgroup="bars",
+                        **_whisker_stem_kw(df[x], df[m_col], df[anchor_y],
+                                           m_color, m_alpha, m_dash, m_lw),
+                    ), row=row, col=col)
 
     # Overlay sets: one marker per category per y panel. An alignment group
     # of their own centers them on the category rather than over whichever
@@ -3741,20 +3855,26 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
     # bar when an unpaired overlay sits over it, and is a bare tick otherwise.
     overlay_anchors = overlay_anchors or {}
     lone_bar_set = active_ds[0] if len(active_ds) == 1 else None
-    for ds, df, n_df in overlay_frames:
+    for ds in _in_draw_order(overlay_listed.values()):
         anchors = overlay_anchors.get(id(ds))
         placements = ([(a, a, {'offsetgroup': f"set_{a.index}", 'alignmentgroup': "bars"}
                         if barmode == 'group' else {}) for a in anchors]
                       if anchors else [(None, lone_bar_set, overlay_group)])
         listed = False
         for idx_y, yi in enumerate(y_list):
+            q = panel_queries[idx_y]
+            if id(ds) not in overlay_frames[q]: continue
+            _, df, n_df = overlay_frames[q][id(ds)]
             if yi not in df.columns: continue
             row, col = (idx_y // ncols) + 1, (idx_y % ncols) + 1
             for anchor, stem_to, group_kw in placements:
-                if anchor is not None and (x not in anchor.columns
+                # A paired set's markers need its bar set's bars on this
+                # panel: skip where that set lacks the column or sits the
+                # panel's query out.
+                if anchor is not None and ((id(anchor), q) not in bar_frames
                                            or yi not in anchor.columns):
                     continue
-                bar_vals = (_bar_values_at(bar_frames.get(id(stem_to)), x, yi, df[x])
+                bar_vals = (_bar_values_at(bar_frames.get((id(stem_to), q)), x, yi, df[x])
                             if stem_to is not None else None)
                 glyph_kw, stem_kw = _overlay_set_glyph_kw(
                     ds, variable_formats.get(yi, {}), edge_default,
@@ -3782,6 +3902,8 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
                         **group_kw, **stem_kw,
                     ), row=row, col=col)
 
+    rows.check()
+
     _label_outer_axes(fig, n_y, ncols, xlabel or x, ylabel)
     if not ylabel:
         # No shared ylabel: each panel names its own variable on the y-axis,
@@ -3801,7 +3923,7 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
                        figsize=(12, 8), ncols=None, nrows=None,
                        darkmode=False, y_lim=None, return_axes=False,
                        hspace=None, vspace=None, spacing_ref=None,
-                       overlay_sets=None, overlay_anchors=None):
+                       overlay_sets=None, overlay_anchors=None, subplot_queries=None):
     """
     Grouped Bar Chart. Subplots are organized by Dataset.
 
@@ -3825,6 +3947,12 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
     that variable's bar, whether or not the set is selected. One paired with
     bar sets in ``overlay_anchors`` (``id(overlay set)`` -> bar Datasets)
     appears only on those sets' panels.
+
+    ``subplot_queries`` gives one query string (or None) per panel, i.e. per
+    bar set; with a single bar set, each entry gets its own panel of it. A
+    panel's query narrows its set's rows, and the overlay sets' drawn there,
+    before they are reduced, and is added to the panel's title. A query no
+    set can evaluate raises.
     """
     overlay_ids = {id(d) for d in overlay_sets or ()}
     active_ds = [d for d in list_of_datasets if d.select and id(d) not in overlay_ids]
@@ -3832,19 +3960,34 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
     markers_list = markers if isinstance(markers, list) else ([markers] if markers else [])
     variable_formats = variable_formats or {}
     agg_func, agg_name = _resolve_agg(agg)
-    n_sets = len(active_ds)
-    nrows, ncols = _calc_grid(n_sets, nrows, ncols)
-    overlay_frames = _overlay_set_frames(overlay_sets, x, y_list, agg_func)
+    if not subplot_queries:
+        panels = [(d, None) for d in active_ds]
+    elif len(active_ds) == 1:
+        panels = [(active_ds[0], q) for q in subplot_queries]
+    elif len(subplot_queries) == len(active_ds):
+        panels = list(zip(active_ds, subplot_queries))
+    else:
+        raise ValueError(f"subplot_queries has {len(subplot_queries)} entries for "
+                         f"{len(active_ds)} subplots (one per bar set); give one "
+                         "per subplot.")
+    n_panels = len(panels)
+    nrows, ncols = _calc_grid(n_panels, nrows, ncols)
+    rows = _PanelRows()
+    overlay_frames = {q: _overlay_set_frames(overlay_sets, x, y_list, agg_func, q, rows)
+                      for q in dict.fromkeys(q for _, q in panels)}
+    overlay_names = list(dict.fromkeys(f"{d.index}: {d.title}"
+                                       for frames in overlay_frames.values()
+                                       for d, _, _ in frames))
 
     fig = make_subplots(rows=nrows, cols=ncols,
-                        subplot_titles=subplot_titles or [d.title_format for d in active_ds])
+                        subplot_titles=subplot_titles or [
+                            d.title_format + (f" · {q}" if q else "") for d, q in panels])
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
         darkmode, suptitle or "Dataset Bar Comparison", figsize,
         barmode=barmode,
         legend=dict(orientation="h"),
-        legend_rows=_legend_rows(y_list + markers_list
-                                 + [f"{d.index}: {d.title}" for d, _, _ in overlay_frames],
+        legend_rows=_legend_rows(y_list + markers_list + overlay_names,
                                  figsize[0] * 100 if figsize else None),
         **({'scattermode': 'group'} if barmode == 'group' else {})
     ))
@@ -3859,11 +4002,11 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
     marker_legend_shown = set()
     overlay_legend_shown = set()
 
-    for idx_ds, ds in enumerate(active_ds):
+    for idx_ds, (ds, query) in enumerate(panels):
         row, col = (idx_ds // ncols) + 1, (idx_ds % ncols) + 1
         if x not in ds.columns: continue
-        df = ds.cols([c for c in dict.fromkeys([x] + y_list + markers_list)
-                      if c in ds.columns])
+        df = rows.frame(ds, [x] + y_list + markers_list, query)
+        if df is None or df.empty: continue
         df, n_df = _bar_frame(df, x, list(df.columns), agg_func)
 
         for idx_y, yi in enumerate(y_list):
@@ -3882,8 +4025,9 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
                 name=yi,
                 legendgroup=yi,
                 legendrank=1000 + idx_y,
-                offsetgroup=offset_group,
-                alignmentgroup="bars",
+                # As in unibar: offsetgroups would defeat barmode='stack'.
+                **({'offsetgroup': offset_group, 'alignmentgroup': "bars"}
+                   if barmode == 'group' else {}),
                 marker_color=bar_color,
                 opacity=bar_alpha,
                 showlegend=show_bar,
@@ -3952,7 +4096,7 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
         # Overlay sets on this panel: each y value over that variable's bar
         # (skipped where this panel's set has no such bar). One legend entry
         # per overlay set, after the variables and marker columns.
-        for o_ds, o_df, o_n in overlay_frames:
+        for o_ds, o_df, o_n in overlay_frames[query]:
             anchors = (overlay_anchors or {}).get(id(o_ds))
             if anchors and all(a is not ds for a in anchors):
                 continue                      # paired with other panels' sets
@@ -3990,7 +4134,8 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
                         **group_kw, **stem_kw,
                     ), row=row, col=col)
 
-    _label_outer_axes(fig, n_sets, ncols, xlabel or x, ylabel)
+    rows.check()
+    _label_outer_axes(fig, n_panels, ncols, xlabel or x, ylabel)
     if y_lim: fig.update_yaxes(range=y_lim)
     if categorical_x: fig.update_xaxes(type='category')
 
@@ -6225,6 +6370,44 @@ def _agg_count(ds, col):
     return int(ds[col].notna().sum())
 
 
+class _PanelRows:
+    """A set's rows for one bar panel, narrowed by that panel's
+    ``subplot_queries`` entry before anything is reduced.
+
+    ``frame(ds, cols, query)`` gives ``ds``'s rows of whichever ``cols`` it
+    has, keeping only those ``query`` matches (on top of the set's own
+    :meth:`query`), or None when the set can't evaluate it — a column it
+    lacks, say — and so sits that panel out, as ``plot`` does. ``check()``
+    then raises for a query no set could evaluate: a mistake, not an empty
+    panel."""
+
+    def __init__(self):
+        self.ok, self.err = set(), {}
+
+    def frame(self, ds, cols, query=None):
+        have = [c for c in dict.fromkeys(cols) if c is not None and c in ds.columns]
+        if not query:
+            return ds.cols(have)
+        df = ds.cols(list(dict.fromkeys(have + _query_columns(query, ds.columns))))
+        try:
+            df = df.query(query)
+        except Exception as e:
+            self.err[query] = e
+            return None
+        self.ok.add(query)
+        return df[have]
+
+    def check(self):
+        for q, err in self.err.items():
+            if q not in self.ok:
+                raise ValueError(f"subplot query {q!r} failed on every set: {err}")
+
+
+def _query_label(query):
+    """A ``subplot_queries`` entry as a panel or category label."""
+    return query or "all rows"
+
+
 def _bar_frame(df, x, cols, func):
     """Reduce ``df`` to one row per ``x`` category for the bar backends.
 
@@ -6254,15 +6437,46 @@ def _agg_hover(agg_name, col, counts_col, sig_figs=None, decimals=None):
     return f"{agg_name} {col}: %{{y:{fmt}}} (n=%{{customdata}})"
 
 
+# Fill patterns that tell the variables apart in bar(by='dataset_x'), where
+# color is the dataset's. The first variable is left plain, so a single y
+# looks like ordinary set-colored bars.
+_VAR_PATTERNS = ('', '/', '\\', 'x', '.', '+', '-', '|')
+
+
+def _var_pattern(idx):
+    return _VAR_PATTERNS[idx % len(_VAR_PATTERNS)]
+
+
+def _fmt_value(value, sig_figs=None, decimals=None):
+    """``value`` as hover text with a set's ``sig_figs`` / ``decimals`` (the
+    built-in ``.4g`` otherwise), for traces whose points belong to several
+    sets and so can't carry one hovertemplate format."""
+    if value is None or pd.isna(value):
+        return ""
+    try:
+        return format(float(value), _hover_fmt(sig_figs, '.4g', decimals))
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable_formats=None,
                          suptitle=None, darkmode=False,
-                         figsize=(12, 8), axis_limits=None, return_axes=False):
+                         figsize=(12, 8), axis_limits=None, return_axes=False,
+                         subplot_queries=None):
     """
     Creates a single grouped bar chart where the X-axis is the Dataset name,
     and the bars are the different Y-variables, each scaled to their own Y-axis.
     Includes an 'agg' parameter to handle multi-row datasets. Hovering a bar
     (or overlay glyph) reports the aggregate as ``<agg>: <value> (n=<points>)``,
     where n counts the valid (non-NaN) rows that fed the aggregation.
+
+    Each bar carries its dataset's formatting, as in the other bar views: the
+    set's ``color`` (hollow, outlined in it, with ``fill=False``), ``alpha``,
+    ``edge_color`` / ``edgewidth``, and ``sig_figs`` / ``decimals`` in the
+    hover. The variables are told apart by a fill pattern (the first plain)
+    and by position within each group. The legend has one entry per set —
+    clicking it hides that set's bars — and, with more than one y, one
+    patterned entry per variable.
 
     ``markers`` columns are aggregated with the same ``agg`` rule and overlaid
     as marker/tick/whisker glyphs (per the ``style`` key of their
@@ -6273,11 +6487,16 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
     scale). Markers beyond the number of y variables fall back to the first
     axis.
 
-    Per-variable ``variable_formats`` overrides apply here: a variable's
-    ``color`` recolors its bar and its Y-axis (overriding the default color
-    cycle), and ``alpha`` sets the bar opacity. Marker columns additionally
-    honor ``marker``/``markersize``/``style`` and ``linestyle``/``linewidth``
-    (the whisker stem).
+    A y variable's ``variable_formats`` ``color`` tints its y-axis and its
+    legend swatch's pattern; ``alpha`` multiplies the set's. Marker columns honor
+    ``color``/``marker``/``markersize``/``alpha``/``style`` and
+    ``linestyle``/``linewidth`` (the whisker stem).
+
+    ``subplot_queries`` (a list of query strings or None) splits the x-axis
+    into one group of datasets per entry, labeled by its query ('all rows'
+    for None): each set's rows are narrowed by that query before they are
+    reduced. A set that can't evaluate a query sits that group out; a query
+    no set can evaluate raises.
     """
     active_ds = [d for d in list_of_datasets if d.select]
     if not active_ds:
@@ -6294,45 +6513,113 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
         raise ValueError("by='dataset_x' reduces each dataset to one bar per "
                          "variable, so it needs an aggregation (agg=False is not allowed).")
 
-    fig = go.Figure()
+    # Category groups: one per subplot_queries entry, each holding every set.
+    queries = list(subplot_queries) if subplot_queries else [None]
+    grouped = bool(subplot_queries)
+    rows = _PanelRows()
+    # stats[(group, id(ds))][col] = (value, n) — None value where the set
+    # lacks the column or sits the group out.
+    stats = {}
+    for gi, q in enumerate(queries):
+        for ds in active_ds:
+            df = rows.frame(ds, y_list + markers_list, q)
+            stats[(gi, id(ds))] = {
+                col: ((None, 0) if df is None or col not in df.columns
+                      else (_agg_column(df, col, agg_func), _agg_count(df, col)))
+                for col in dict.fromkeys(y_list + markers_list)}
+    rows.check()
 
-    x_labels = [f"{ds.index}: {ds.title}" for ds in active_ds]
+    def x_of(points):
+        """Category coordinates for ``(group, ds)`` points: the set's label,
+        under its query's when grouped (a two-level category axis)."""
+        if not grouped:
+            return [ds.title_format for _, ds in points]
+        return [[_query_label(queries[gi]) for gi, _ in points],
+                [ds.title_format for _, ds in points]]
+
+    all_points = [(gi, ds) for gi in range(len(queries)) for ds in active_ds]
+    x_all = x_of(all_points)
+    group_lines = ([f"<br>{_query_label(queries[gi])}" for gi, _ in all_points]
+                   if grouped else [""] * len(all_points))
+
+    fig = go.Figure()
 
     extras_count = max(0, len(y_list) - 2)
     width_per_axis = _yaxis_slot_fraction(
         0.08, (figsize[0] * 100 if figsize else 1200) - 80
               - (50 + extras_count * 80))
     required_space = extras_count * width_per_axis
-    x_domain_end = max(0.5, 1.0 - required_space) 
+    x_domain_end = max(0.5, 1.0 - required_space)
+
+    edge_default = 'white' if darkmode else 'black'
+    show_vars = len(y_list) > 1
 
     for idx_y, yi in enumerate(y_list):
         var_fmt = variable_formats.get(yi, {})
-        var_color = var_fmt.get('color', color_cycle[idx_y % len(color_cycle)])
-        var_alpha = var_fmt.get('alpha')
-
-        y_data = [_agg_column(ds, yi, agg_func) for ds in active_ds]
-
+        var_color = var_fmt.get('color')
+        var_alpha = var_fmt.get('alpha', 1.0)
+        pattern_shape = _var_pattern(idx_y)
         y_axis_name = "y" if idx_y == 0 else f"y{idx_y + 1}"
+        group_kw = dict(offsetgroup=str(idx_y), alignmentgroup='bars')
 
-        fig.add_trace(go.Bar(
-            name=yi,
-            x=x_labels,
-            y=y_data,
-            yaxis=y_axis_name,
-            offsetgroup=str(idx_y),
-            marker_color=var_color,
-            opacity=var_alpha if var_alpha is not None else 1.0,
-            customdata=[_agg_count(ds, yi) for ds in active_ds],
-            hovertemplate=(f"<b>{yi}</b><br>%{{x}}<br>"
-                           f"{agg_name}: %{{y:.4g}} (n=%{{customdata}})<extra></extra>")
-        ))
+        # One trace per (set, variable): the set's own color, alpha, edge and
+        # hover precision; legendgroup ties a set's bars to its legend entry,
+        # which rides on its first variable's (plain) bar.
+        for ds in active_ds:
+            points = [(gi, ds) for gi in range(len(queries))]
+            vals = [stats[(gi, id(ds))][yi] for gi, _ in points]
+            fill_color = ds.color if ds.fill else 'rgba(0,0,0,0)'
+            # On a filled bar Plotly picks a hatch color that contrasts with
+            # the fill; a hollow bar is hatched in the set's color.
+            pattern = (dict(shape=pattern_shape, fillmode='overlay',
+                            **({} if ds.fill else {'fgcolor': ds.color}))
+                       if pattern_shape else None)
+            fmt = _hover_fmt(ds.sig_figs, '.4g', ds.decimals)
+            fig.add_trace(go.Bar(
+                name=ds.title_format,
+                x=x_of(points),
+                y=[v for v, _ in vals],
+                yaxis=y_axis_name,
+                **group_kw,
+                legendgroup=f"group_{ds.index}",
+                legendrank=1000 + ds.index,
+                showlegend=idx_y == 0 and ds.show_legend,
+                marker=dict(
+                    color=fill_color,
+                    line=dict(color=(ds.edge_color or edge_default) if ds.fill else ds.color,
+                              width=(ds.edgewidth if ds.fill
+                                     else _hollow_edgewidth(ds.edgewidth))),
+                    **({'pattern': pattern} if pattern else {}),
+                ),
+                opacity=(ds.alpha if ds.alpha is not None else 1.0) * var_alpha,
+                customdata=[[n, _query_label(queries[gi])] for (_, n), (gi, _) in
+                            zip(vals, points)],
+                hovertemplate=(f"<b>{yi}</b><br>{ds.title_format}"
+                               + ("<br>%{customdata[1]}" if grouped else "")
+                               + f"<br>{agg_name}: %{{y:{fmt}}} (n=%{{customdata[0]}})"
+                               "<extra></extra>"),
+            ))
 
-        axis_layout = dict(
-            title=yi,
-            title_font=dict(color=var_color),
-            tickfont=dict(color=var_color),
-            showgrid=(idx_y == 0)
-        )
+        if show_vars:
+            # Legend-only swatch: the variable's pattern on a neutral fill,
+            # as a zero-height bar (Plotly lists no entry for a trace without
+            # data). Same offsetgroup as its bars, so it takes no slot.
+            first = x_of(all_points[:1])
+            fig.add_trace(go.Bar(
+                name=yi, x=first, y=[0], yaxis=y_axis_name, **group_kw,
+                legendgroup=f"var_{yi}", legendrank=1500 + idx_y,
+                marker=dict(color='rgba(150,150,150,0.6)',
+                            line=dict(color=edge_default, width=0),
+                            **({'pattern': dict(shape=pattern_shape, fillmode='overlay',
+                                                **({'fgcolor': var_color} if var_color else {}))}
+                               if pattern_shape else {})),
+                hoverinfo='skip',
+            ))
+
+        axis_layout = dict(title=yi, showgrid=(idx_y == 0))
+        if var_color:
+            axis_layout.update(title_font=dict(color=var_color),
+                               tickfont=dict(color=var_color))
 
         # A marker column pairs positionally to the idx-th y variable's axis
         # (see the marker loop below), so its scale() unions into that axis.
@@ -6354,11 +6641,9 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
             axis_layout.update(dict(overlaying='y', side='right', anchor='free', position=pos))
             fig.update_layout({f"yaxis{idx_y + 1}": axis_layout})
 
-    edge_default = 'white' if darkmode else 'black'
-
     for m_idx, m_col in enumerate(markers_list):
-        m_vals = pd.Series([_agg_column(ds, m_col, agg_func) for ds in active_ds],
-                           dtype=float)
+        m_stats = [stats[(gi, id(ds))][m_col] for gi, ds in all_points]
+        m_vals = pd.Series([v for v, _ in m_stats], dtype=float)
         if m_vals.isna().all():
             continue
 
@@ -6366,8 +6651,8 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
         # variable (its axis, its bars); extras fall back to the first.
         anchor_idx = m_idx if m_idx < len(y_list) else 0
         anchor_axis = 'y' if anchor_idx == 0 else f"y{anchor_idx + 1}"
-        anchor_vals = pd.Series([_agg_column(ds, y_list[anchor_idx], agg_func)
-                                 for ds in active_ds], dtype=float)
+        anchor_vals = pd.Series([stats[(gi, id(ds))][y_list[anchor_idx]][0]
+                                 for gi, ds in all_points], dtype=float)
 
         var_fmt = variable_formats.get(m_col, {})
         m_symbol = get_plotly_marker(var_fmt.get('marker') or marker_map(m_idx))
@@ -6386,10 +6671,11 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
                     if attach else {})
 
         fig.add_trace(go.Scatter(
-            x=x_labels, y=m_vals,
+            x=x_all, y=m_vals,
             mode='markers',
             name=m_col,
             legendgroup=f"marker_{m_col}",
+            legendrank=2000 + m_idx,
             yaxis=anchor_axis,
             **group_kw,
             **_overlay_marker_kw(m_style, m_symbol, m_color, m_size,
@@ -6397,27 +6683,44 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
                                  values=m_vals,
                                  bar_values=anchor_vals if attach else None,
                                  stem_dash=m_dash, stem_width=m_lw),
-            customdata=[_agg_count(ds, m_col) for ds in active_ds],
-            hovertemplate=(f"<b>{m_col}</b><br>%{{x}}<br>"
-                           f"{agg_name}: %{{y:.4g}} (n=%{{customdata}})<extra></extra>")
+            # The points belong to different sets, so each value is
+            # pre-formatted with its own set's precision.
+            customdata=[[n, _fmt_value(v, ds.sig_figs, ds.decimals), ds.title_format + g]
+                        for (v, n), (_, ds), g in zip(m_stats, all_points, group_lines)],
+            hovertemplate=(f"<b>{m_col}</b><br>%{{customdata[2]}}<br>"
+                           f"{agg_name}: %{{customdata[1]}} (n=%{{customdata[0]}})"
+                           "<extra></extra>")
         ))
 
         if m_style == 'whisker' and attach and m_dash and m_dash != 'solid':
+            stem_kw = _whisker_stem_kw(list(range(len(all_points))), m_vals,
+                                       anchor_vals, m_color, m_alpha, m_dash, m_lw)
+            # _whisker_stem_kw pairs up x positions; map them back to this
+            # axis's categories (one or two levels), None between segments.
+            pos = stem_kw['x']
+            if grouped:
+                stem_kw['x'] = [[None if p is None else x_all[0][p] for p in pos],
+                                [None if p is None else x_all[1][p] for p in pos]]
+            else:
+                stem_kw['x'] = [None if p is None else x_all[p] for p in pos]
             fig.add_trace(go.Scatter(
                 name=f"{m_col} (stem)",
                 legendgroup=f"marker_{m_col}",
                 yaxis=anchor_axis,
                 **group_kw,
-                **_whisker_stem_kw(x_labels, m_vals, anchor_vals,
-                                   m_color, m_alpha, m_dash, m_lw),
+                **stem_kw,
             ))
 
+    title = suptitle or f"Variables by Dataset ({agg_name})"
+    legend_names = ([d.title_format for d in active_ds]
+                    + (y_list if show_vars else []) + markers_list)
     fig.update_layout(**_base_layout(
-        darkmode, suptitle or f"Variables by Dataset ({agg_name})", figsize,
+        darkmode, title, figsize,
         barmode='group',
         xaxis=dict(domain=[0, x_domain_end], title="Dataset"),
         margin=dict(r=50 + (extras_count * 80)),
         legend=dict(orientation="h"),
+        legend_rows=_legend_rows(legend_names, figsize[0] * 100 if figsize else None),
         scattermode='group'
     ))
 
@@ -8209,7 +8512,7 @@ class UnichartNotebook:
             print(f"Error reading clipboard: {e}")
 
     # ------------------------------------------------------------------
-    # Sessions (save/restore data sources + formatting)
+    # Sessions (save/restore formatting, optionally with the data)
     # ------------------------------------------------------------------
 
     # Per-set attributes captured by save_session and restored verbatim by
@@ -8241,7 +8544,27 @@ class UnichartNotebook:
         'static_images', 'static_scale', 'copy_buttons', 'float32',
     )
 
+    # The entries of _SESSION_SET_FORMAT_ATTRS that say how a set was *built*
+    # rather than how it is drawn. A formatting-only session entry is applied
+    # to a set that is already loaded, which knows these for itself.
+    _SESSION_SET_STRUCTURAL_ATTRS = ('set_type', 'data_type', 'delta_sets')
+
     _SESSION_MARKER_SENTINEL = '__MARKER_BY_INDEX__'
+
+    @staticmethod
+    def _session_data_mode(data):
+        """Normalize a ``save_session(data=...)`` / ``save_png(embed_session=...)``
+        value: None (formatting only), ``'link'``, ``'auto'`` or ``'embed'``."""
+        if data is None or data is False:
+            return None
+        if data is True:
+            return 'auto'
+        mode = {'none': None, 'link': 'link', 'auto': 'auto',
+                'embed': 'embed', 'all': 'embed'}.get(data, data)
+        if mode not in (None, 'link', 'auto', 'embed'):
+            raise ValueError(f"Invalid data option {data!r}: expected False, "
+                             "'link', True or 'embed'")
+        return mode
 
     @staticmethod
     def _session_json_default(o):
@@ -8397,55 +8720,67 @@ class UnichartNotebook:
             series[name] = s
         return pd.DataFrame(series)[payload['columns']]
 
-    def save_session(self, path, embed_data=True, parms=None):
-        """Save a reloadable plotting session: every set's data source, query
-        and formatting, plus the notebook-level formatting state.
+    def save_session(self, path, data=False, parms=None, embed_data=None):
+        """Save a session: the formatting of every set and of the notebook,
+        and optionally the data it was drawn from.
 
-        Each set is saved either as a **file reference** (path + read options +
-        group key, when the set was loaded from a file that still exists and
-        the set's columns are unchanged since loading) or as **embedded data**
-        (the rows themselves, stored in the session file). Restore with
-        :meth:`load_session`. File references store both the absolute path
-        and the path relative to the session file, so a session moved
-        together with its data files still loads.
+        By default a session is **formatting only**. Each set contributes its
+        formatting dictionary — color, marker, line style, hue, display
+        parameters and so on — with its title, query, select flag and order;
+        the notebook contributes its own formatting (style, labels, limits,
+        lines, font sizes, stored defaults). No rows and no file paths are
+        written, so the file is small and carries nothing about the data but
+        column names. :meth:`load_session` applies it to the sets already
+        loaded, matching them by index: load the data, then the session.
 
-        The most recent plotting call is recorded too, so ``load_session``
-        replays it and the figure comes back with the data — the same thing
-        :meth:`save_png` embeds in a PNG.
+        ``data`` ties the data in as well, so the session reloads on its own.
+        Each set is then saved either as a **file reference** (path + read
+        options + group key) or as **embedded data** (the rows themselves).
+        File references store both the absolute path and the path relative to
+        the session file, so a session moved together with its data files
+        still loads.
+
+        The most recent plotting call is recorded either way, so
+        ``load_session`` replays it and the figure comes back.
 
         Parameters
         ----------
         path : str | Path
             Destination ``.json`` file.
-        embed_data : bool | 'all'
-            ``True`` (default): embed the rows of any set that cannot be
-            reproduced from a file — in-memory loads, derived sets (delta/
-            combine), df-replaced sets, sets with added or overwritten
-            columns, sets read by your own reader (``load(reader=...)``,
+        data : False | 'link' | True | 'embed'
+            ``False`` (default): formatting only. ``'link'``: file references
+            only; a set that cannot be reproduced from a file is skipped with
+            a warning. ``True``: file references where they work, embedded
+            rows for the rest — in-memory loads, derived sets (delta/combine),
+            df-replaced sets, sets with added or overwritten columns, sets
+            read by your own reader (``load(reader=...)``,
             :meth:`register_reader`), or sets whose source file has gone
-            missing. ``False``: save file references
-            only; non-reproducible sets are skipped with a warning. ``'all'``:
-            embed every set's rows, making the session file fully
-            self-contained (survives source-file edits/deletion).
+            missing. ``'embed'``: embed every set's rows, making the session
+            file fully self-contained (survives source-file edits/deletion).
         parms : str | list of str, optional
             Whitelist of columns to embed. By default an embedded set stores
             every column it owns; with a whitelist only these columns (plus
             any a set's query, hue, style or recorded plot call needs, added
             automatically) are written, which keeps sessions small when the
-            data is wide. Has no
-            effect on file-referenced sets, which re-read the whole file. A
-            set with none of the columns is skipped with a warning.
+            data is wide. Has no effect on file-referenced sets, which re-read
+            the whole file, or on a formatting-only session. A set with none
+            of the columns is skipped with a warning.
+        embed_data : optional
+            The earlier spelling of ``data``: ``False`` is ``'link'`` and
+            ``'all'`` is ``'embed'``.
 
         Notes
         -----
         Column writes through ``ds[col] = ...``, :meth:`set_column` and
         :meth:`add_column` are tracked, but in-place edits made directly on
         ``uc.df`` (``uc.df.loc[...] = ...``) are not detectable and would be
-        lost on reload — pass ``embed_data='all'`` to be safe. Queries are
+        lost on reload — pass ``data='embed'`` to be safe. Queries are
         saved as expressions and re-run on load.
         """
+        if embed_data is not None:
+            data = 'link' if embed_data is False else embed_data
         path = Path(path)
-        session, stats = self._build_session(embed_data, path,
+        session, stats = self._build_session(data, path,
                                              plot_call=self._last_plot_call,
                                              parms=parms)
         with open(path, 'w', encoding='utf-8') as fh:
@@ -8460,10 +8795,12 @@ class UnichartNotebook:
     @staticmethod
     def _session_summary(stats):
         n_sets, n_file, n_embedded, skipped = stats
+        if not (n_file or n_embedded or skipped):
+            return f"formatting for {n_sets} set(s), no data"
         msg = f"{n_sets} set(s) ({n_file} file-referenced, {n_embedded} embedded)"
         if skipped:
-            msg += (f"; skipped {len(skipped)} set(s) with no file source "
-                    f"{skipped} (use embed_data=True to include them)")
+            msg += (f"; skipped {len(skipped)} set(s) {skipped} with nothing "
+                    f"to save (data=True embeds a set that has no file)")
         return msg
 
     @staticmethod
@@ -8487,23 +8824,27 @@ class UnichartNotebook:
             needed |= own & {v for v in vals if isinstance(v, str)}
         return needed
 
-    def _build_session(self, embed_data, path, plot_call=None, parms=None):
+    def _build_session(self, data, path, plot_call=None, parms=None):
         """Assemble the session dict :meth:`save_session` writes (and
-        :meth:`save_png` embeds). ``path`` is the file the session will live
+        :meth:`save_png` embeds). ``data`` is the ``save_session`` option:
+        falsy writes formatting-only entries, which carry the set's index in
+        place of a ``source``. ``path`` is the file the session will live
         in — file references are also stored relative to it. ``plot_call``
         (see :meth:`_record_plot_call`) is included when given so the plot can
         be replayed; ``parms`` whitelists the columns embedded sets store
         (see :meth:`save_session`). Returns
         ``(session, (n_sets, n_file, n_embedded, skipped))``.
         """
-        embed_all = (embed_data == 'all')
+        mode = self._session_data_mode(data)
+        embed_all = (mode == 'embed')
+        embed_data = mode in ('auto', 'embed')
         keep = None if parms is None else set(coerce_display_parms(parms))
         set_entries, n_file, n_embedded, skipped = [], 0, 0, []
 
         for ds in self.sets:
             src = ds._source or {}
             file_ok = False
-            if not embed_all and src.get('path'):
+            if mode is not None and not embed_all and src.get('path'):
                 file_ok = Path(src['path']).is_file()
                 if file_ok and src.get('load_cols') is not None:
                     # Columns added since load (ds['NEW']=..., set_column, ...)
@@ -8524,7 +8865,9 @@ class UnichartNotebook:
                     except TypeError:
                         file_ok = False
 
-            if file_ok:
+            if mode is None:
+                source = None
+            elif file_ok:
                 source = {'kind': 'file', 'path': str(src['path']),
                           'rel_path': self._session_relpath(src['path'], path),
                           'read_kwargs': src.get('read_kwargs'),
@@ -8550,14 +8893,16 @@ class UnichartNotebook:
                 continue
 
             entry = {
+                'index': ds.index,
                 'title': ds.title,
                 'query': ds._query,
                 'select': ds._select,
                 'order': ds._order,
-                'source': source,
                 'format': {a: getattr(ds, a, None)
                            for a in self._SESSION_SET_FORMAT_ATTRS},
             }
+            if source is not None:
+                entry['source'] = source
             set_entries.append(entry)
 
         nb_state = {a: getattr(self, a, None) for a in self._SESSION_NB_ATTRS}
@@ -8574,7 +8919,7 @@ class UnichartNotebook:
             k: (self._SESSION_MARKER_SENTINEL if v is _MARKER_BY_INDEX else v)
             for k, v in self.default_format.items()}
 
-        session = {'unichart_session': 1,
+        session = {'unichart_session': 2,
                    'saved': datetime.now().isoformat(timespec='seconds'),
                    'notebook': nb_state,
                    'sets': set_entries}
@@ -8584,13 +8929,23 @@ class UnichartNotebook:
 
     def load_session(self, path, restore_notebook_format=True, replay=True):
         """Restore a session saved by :meth:`save_session` — or embedded in a
-        PNG by :meth:`save_png` — reload every set from its file reference or
-        embedded data, then reapply titles, queries, select flags and all
+        PNG by :meth:`save_png`: reapply titles, queries, select flags and all
         formatting. The plot call stored with the session is then replayed
         (``replay=True``) so the figure comes back as ``last_fig`` and is
         displayed.
 
-        Sets are appended after any already-loaded sets (load into a fresh
+        A **formatting-only** session (the ``save_session`` default) is
+        applied to the sets already loaded, entry by entry, to the set at the
+        index each was saved from — so load the data first, the same way it
+        was loaded when the session was saved. It overwrites those sets'
+        titles, queries, select flags and formatting. Entries with no set to
+        go on are reported and dropped, and sets the session has no entry for
+        are left as they are. With nothing loaded at all, only the
+        notebook-level formatting is restored and nothing is replayed.
+
+        A session **saved with its data** (``save_session(data=...)``, or a
+        ``save_png`` image) reloads every set from its file reference or
+        embedded rows instead. Those sets are appended after any already-loaded sets (load into a fresh
         notebook to reproduce the saved indices exactly; ``delta_sets``
         base/study references are shifted to match the new positions either
         way). File-referenced sets re-read their source file (by absolute
@@ -8616,7 +8971,7 @@ class UnichartNotebook:
             restored data and formatting in place. Pass False to only restore
             the data and formatting.
 
-        Returns the list of Datasets created.
+        Returns the list of Datasets the session formatted or created.
         """
         with open(path, 'rb') as fh:
             head = fh.read(len(_PNG_SIGNATURE))
@@ -8631,12 +8986,28 @@ class UnichartNotebook:
         if 'unichart_session' not in session:
             raise ValueError(f"{path} is not a unichart session file.")
 
-        created = self._restore_session(session, path, restore_notebook_format)
+        formatted, created, unmatched = self._restore_session(
+            session, path, restore_notebook_format)
         base_offset = len(self.sets) - len(created)
-        print(f"Loaded session from {path}: {len(created)} set(s) restored"
-              + (f" (appended after {base_offset} existing)" if base_offset else ""))
+        parts = []
+        if formatted or unmatched:
+            parts.append(f"formatting applied to {len(formatted)} loaded set(s)")
+        if created or not parts:
+            parts.append(
+                f"{len(created)} set(s) restored"
+                + (f" (appended after {base_offset} existing)"
+                   if created and base_offset else ""))
+        print(f"Loaded session from {path}: " + ", ".join(parts))
+        if unmatched:
+            print(f"Warning: the session formats {len(unmatched)} set(s) that "
+                  f"are not loaded (index {unmatched}). It was saved without "
+                  "its data: load the data first, then the session.")
 
         call = session.get('plot_call')
+        if not self.sets:
+            # Nothing to draw: say why once, above, rather than let the replay
+            # fail on a column that isn't there.
+            call = None
         if replay and isinstance(call, dict) and call.get('method'):
             method = getattr(self, call['method'], None)
             if method is None:
@@ -8659,27 +9030,40 @@ class UnichartNotebook:
                 else:
                     if result is not None and _display_renders():
                         display(result)
-        return created
+        return formatted + created
 
     @classmethod
     def from_session(cls, path, **kwargs):
         """A fresh notebook with ``path`` (a session ``.json`` or a PNG from
         :meth:`save_png`) loaded — ``UnichartNotebook.from_session('plot.png')``
         remakes the plot from the image alone. ``kwargs`` go to
-        :meth:`load_session`."""
+        :meth:`load_session`. Only a session saved with its data fills the
+        notebook; a formatting-only one needs sets to go on, so use
+        :meth:`load_session` after loading them."""
         uc = cls()
         uc.load_session(path, **kwargs)
         return uc
 
     def _restore_session(self, session, path, restore_notebook_format=True):
         """Apply a session dict (see :meth:`_build_session`) to this notebook;
-        ``path`` locates session-relative file references. Returns the
-        Datasets created."""
+        ``path`` locates session-relative file references. Returns
+        ``(formatted, created, unmatched)``: the loaded Datasets that
+        formatting-only entries were applied to, the Datasets created from
+        entries that carry their data, and the indices of formatting-only
+        entries with no loaded set to go on."""
         base_offset = len(self.sets)
         frames, kept_entries, file_cache, resolved_paths = [], [], {}, {}
+        format_entries = []
 
         for i, entry in enumerate(session.get('sets', [])):
             src = entry.get('source') or {}
+            if not src:
+                # Formatting only: goes onto the set already at this index.
+                idx = entry.get('index')
+                if isinstance(idx, bool) or not isinstance(idx, int):
+                    idx = len(format_entries)
+                format_entries.append((idx, entry))
+                continue
             kind = src.get('kind')
             try:
                 if kind == 'embedded':
@@ -8725,33 +9109,7 @@ class UnichartNotebook:
         created = self._register_sets(frames)
 
         for ds, (entry_pos, entry) in zip(created, kept_entries):
-            fmt = entry.get('format') or {}
-            for attr in self._SESSION_SET_FORMAT_ATTRS:
-                if attr not in fmt:
-                    continue
-                value = fmt[attr]
-                if attr == 'delta_sets' and isinstance(value, dict):
-                    value = dict(value)
-                    for ref in ('base', 'study'):
-                        if isinstance(value.get(ref), int):
-                            value[ref] += base_offset
-                try:
-                    setattr(ds, attr, value)
-                except (ValueError, TypeError) as e:
-                    print(f"Warning: set {ds.index}: could not restore "
-                          f"{attr}={value!r} ({e})")
-            # 'index' is a valid order sentinel the setter rejects; assign
-            # directly, as _inherit_set_format does.
-            ds._order = entry.get('order')
-            if entry.get('query'):
-                try:
-                    ds.query = entry['query']
-                except ValueError as e:
-                    print(f"Warning: set {ds.index}: could not restore query "
-                          f"{entry['query']!r} ({e})")
-            # After the query: an emptied query flips select off, and the
-            # saved flag is the state the user actually had.
-            ds._select = bool(entry.get('select', True))
+            self._apply_session_entry(ds, entry, base_offset)
 
             # Re-attach provenance so the restored session can be re-saved.
             src = entry.get('source') or {}
@@ -8765,6 +9123,17 @@ class UnichartNotebook:
                               'synth_cols': dict(src.get('synth_cols') or {}),
                               'load_cols': set(ds._own_cols)}
 
+        # Formatting-only entries, onto the sets that were here before this
+        # load (never onto the ones it just created).
+        formatted, unmatched = [], []
+        for idx, entry in format_entries:
+            if 0 <= idx < base_offset:
+                ds = self.sets[idx]
+                self._apply_session_entry(ds, entry, 0, loaded=True)
+                formatted.append(ds)
+            else:
+                unmatched.append(idx)
+
         if restore_notebook_format and isinstance(session.get('notebook'), dict):
             nb_state = session['notebook']
             style = nb_state.get('plot_style')
@@ -8775,7 +9144,13 @@ class UnichartNotebook:
                 self.default_format = {
                     k: (_MARKER_BY_INDEX if v == self._SESSION_MARKER_SENTINEL else v)
                     for k, v in nb_state['default_format'].items()}
+            # float32 converts the rows already loaded. That is the saved
+            # state coming back when the session brought its own data, and a
+            # formatting file rewriting the user's data when it did not.
+            carries_data = any(e.get('source') for e in session.get('sets', []))
             for attr in self._SESSION_NB_ATTRS:
+                if attr == 'float32' and not carries_data:
+                    continue
                 if attr in nb_state:
                     # Checked attributes (figsize, the font sizes) reject a bad
                     # saved value; skip that one rather than stop halfway.
@@ -8817,7 +9192,68 @@ class UnichartNotebook:
                 except (TypeError, ValueError) as exc:
                     print(f"Warning: session value for plot_size ignored ({exc})")
 
-        return created
+        return formatted, created, unmatched
+
+    def _apply_session_entry(self, ds, entry, base_offset, loaded=False):
+        """Put one session set entry's formatting, order, query and select
+        flag on ``ds``.
+
+        ``loaded`` marks a formatting-only entry going onto a set that was
+        already there, rather than one just created from the entry's own data:
+        its title is taken from the entry too, the attributes describing how
+        the set was built are left alone, and a query or order column the set
+        doesn't have costs a warning and leaves what it had.
+        """
+        fmt = entry.get('format') or {}
+        for attr in self._SESSION_SET_FORMAT_ATTRS:
+            if attr not in fmt:
+                continue
+            if loaded and attr in self._SESSION_SET_STRUCTURAL_ATTRS:
+                continue
+            value = fmt[attr]
+            if attr == 'delta_sets' and isinstance(value, dict):
+                value = dict(value)
+                for ref in ('base', 'study'):
+                    if isinstance(value.get(ref), int):
+                        value[ref] += base_offset
+            try:
+                setattr(ds, attr, value)
+            except (ValueError, TypeError) as e:
+                print(f"Warning: set {ds.index}: could not restore "
+                      f"{attr}={value!r} ({e})")
+        order = entry.get('order')
+        if loaded:
+            if entry.get('title'):
+                ds.title = entry['title']
+            if order is None or order == 'index' or order in ds.columns:
+                ds._order = order
+            else:
+                print(f"Warning: set {ds.index}: order column {order!r} "
+                      "not in this set, order left as it was")
+        else:
+            # 'index' is a valid order sentinel the setter rejects; assign
+            # directly, as _inherit_set_format does.
+            ds._order = order
+        query = entry.get('query')
+        if query or loaded:
+            previous = ds._query
+            try:
+                ds.query = query
+            except ValueError as e:
+                print(f"Warning: set {ds.index}: could not restore query "
+                      f"{query!r} ({e})")
+                if loaded:
+                    # The setter stores the expression before evaluating it;
+                    # the mask is still the previous query's.
+                    ds._query = previous
+        # After the query: an emptied query flips select off, and the
+        # saved flag is the state the user actually had. Unless the query
+        # matched nothing in a loaded set, which is this data's answer and not
+        # the saved one: selected, it would draw every row unfiltered.
+        if loaded and ds._query and ds._query_mask is None:
+            ds._select = False
+        else:
+            ds._select = bool(entry.get('select', True))
 
     def clear_data(self):
         self.sets = []
@@ -11981,12 +12417,19 @@ class UnichartNotebook:
             self._custom_legend = {(rename if k == targets[0] else k): v
                                     for k, v in self._custom_legend.items()}
 
-    def scale(self, column, range_tuple):
+    def scale(self, column, range_tuple=_UNSET):
         """
         Set specific axis limits for one or more parameters.
 
         ``column`` may be a single parameter name or a list/tuple of names,
         in which case the same ``range_tuple`` is applied to each.
+
+        ``column`` may also be a dict of parameter -> range, given without
+        ``range_tuple``, to set several different limits at once; this is the
+        form :meth:`get_scales` returns, so ``scale(saved)`` restores a
+        snapshot. A value of ``'reset'`` (or ``'clear'``, or None) clears that
+        parameter's limit. Every entry is checked before any is applied, so a
+        bad one leaves the limits unchanged.
 
         Pass ``'reset'`` (alias ``'clear'``, or None) as ``range_tuple`` to
         remove the stored limits; ``column='all'`` then clears every axis
@@ -11996,6 +12439,24 @@ class UnichartNotebook:
         ``bar(markers=...)``) is a valid ``column`` here: it shares the bar's
         y-axis, so its range is unioned with the bar variable's own scale.
         """
+        if isinstance(column, dict):
+            if range_tuple is not _UNSET:
+                raise TypeError("scale() takes no range_tuple with a dict: the "
+                                "dict's values are the ranges, e.g. "
+                                "scale({'rpm': (0, 6000), 'egt_c': 'reset'})")
+            for col, rng in column.items():
+                clears = rng is None or (isinstance(rng, str) and rng in ('clear', 'reset'))
+                if not clears and not (isinstance(rng, (list, tuple)) and len(rng) == 2):
+                    raise ValueError(f"Invalid range for {col}. Must be a tuple "
+                                     f"(min, max), or 'reset' to clear it; got {rng!r}.")
+            for col, rng in column.items():
+                self.scale(col, rng)
+            return
+        if range_tuple is _UNSET:
+            raise TypeError("scale() needs a range_tuple, e.g. scale('rpm', (0, 6000)), "
+                            "or a dict of parameter -> range, e.g. "
+                            "scale({'rpm': (0, 6000)})")
+
         clearing = range_tuple in ('clear', 'reset') or range_tuple is None
         if clearing and column == 'all':
             self.axis_limits.clear()
@@ -12018,6 +12479,136 @@ class UnichartNotebook:
                     print(f"Limits set for '{col}': {range_tuple}")
                 else:
                     raise ValueError(f"Invalid range for {col}. Must be a tuple (min, max).")
+
+    def get_scales(self, column=None):
+        """Return the axis limits set with :meth:`scale`, as a dict of
+        parameter -> ``(lo, hi)``.
+
+        ``column`` (a parameter name or list of names) narrows the dict to
+        those parameters; names with no limit set are left out. The dict is
+        a copy: changing it leaves the notebook's limits alone, and each
+        entry can go straight back into ``scale(param, (lo, hi))``.
+        """
+        if column is None:
+            wanted = list(self.axis_limits)
+        else:
+            wanted = list(column) if isinstance(column, (list, tuple)) else [column]
+        return {col: tuple(self.axis_limits[col])
+                for col in wanted if col in self.axis_limits}
+
+    def freeze_scales(self, column=None, overwrite=True, exact=None):
+        """Keep the axis ranges of the last plot for later plots: each
+        parameter on one of its axes gets the range drawn there as a
+        :meth:`scale` limit, so any later plot showing that parameter uses it.
+
+        ``column`` (a parameter name or list of names) freezes only those.
+        With ``overwrite=False`` a parameter that already has a limit keeps it.
+
+        Ranges Plotly worked out itself (autorange) are read back exactly by
+        rendering the figure through kaleido, the engine ``save_png`` uses; it
+        takes a second or two. ``exact`` picks how: None (default) uses kaleido
+        when it works and otherwise falls back to an estimate from the plotted
+        values (padded as Plotly pads, but not to the pixel), saying so; True
+        insists on kaleido and raises when it can't run; False always
+        estimates, without kaleido.
+
+        A parameter drawn on several axes with different ranges (subplots with
+        their own ``subplot_scales`` or queries) gets one range covering them
+        all. Not frozen, and named in the printout: category, date and log
+        axes. Polar plots and tables have no Cartesian axes to freeze, and
+        color ranges (contour ``z``, a numeric ``hue``) are not frozen.
+
+        A parameter drawn at the limit it already has is left as it is (a
+        reversed limit stays reversed). Legend-only traces
+        (``suppress_legends=True``) count toward the ranges.
+
+        Returns the frozen parameters' limits, as a dict like
+        :meth:`get_scales` gives; ``scale(column, 'reset')`` undoes one.
+        """
+        fig = self.last_fig
+        if fig is None:
+            print("No plot to freeze: draw one first.")
+            return {}
+        axis_params = getattr(fig, _AXIS_PARAMS_ATTR, None) or {}
+        if column is not None:
+            wanted = set(column) if isinstance(column, (list, tuple)) else {column}
+            missing = [c for c in (column if isinstance(column, (list, tuple)) else [column])
+                       if c not in axis_params.values()]
+            if missing:
+                print(f"Not on an axis of the last plot: {missing}")
+            axis_params = {k: p for k, p in axis_params.items() if p in wanted}
+        if not axis_params:
+            if column is None:
+                print("Nothing to freeze: the last plot has no parameter on a "
+                      "Cartesian axis.")
+            return {}
+
+        full = None
+        if exact is not False:
+            try:
+                # Plotly leaves legend-only traces (suppress_legends=True) out
+                # of the autorange; measure a copy that shows them.
+                measured = go.Figure(fig)
+                measured.update_traces(visible=True, selector=dict(visible='legendonly'))
+                full = measured.full_figure_for_development(warn=False)
+            except Exception as err:
+                if exact:
+                    raise RuntimeError(
+                        "freeze_scales(exact=True) needs kaleido to render the "
+                        f"figure (pip install 'unichart[png]'): {err}") from err
+
+        ranges, skipped = {}, {}
+        for key, param in axis_params.items():
+            # An axis following another (a marginal strip) has that axis's
+            # range; its own traces must not widen it.
+            follows = fig.layout[key].matches
+            if follows and _ref_axis_key(follows) in axis_params:
+                continue
+            if full is not None:
+                ax = full.layout[key]
+                kind = ax.type or 'linear'
+                rng = tuple(ax.range) if (kind == 'linear' and ax.range) else None
+            else:
+                ax = fig.layout[key]
+                kind = ax.type or 'linear'
+                rng = None
+                if kind == 'linear':
+                    rng = (tuple(ax.range) if ax.range is not None
+                           else _axis_extent_from_traces(fig, key))
+                    if rng is None:
+                        kind = 'non-numeric'
+            if rng is None:
+                skipped.setdefault(param, kind)
+                continue
+            ranges.setdefault(param, []).append(rng)
+
+        frozen, kept, unchanged = {}, [], {}
+        for param, rngs in ranges.items():
+            if not overwrite and param in self.axis_limits:
+                kept.append(param)
+                continue
+            # Identical ranges collapse first, so one drawn on several axes
+            # keeps its direction (a reversed limit stays reversed).
+            rngs = list(dict.fromkeys(tuple(float(v) for v in r) for r in rngs))
+            stored = self.axis_limits.get(param)
+            if stored is not None and rngs == [tuple(float(v) for v in stored)]:
+                unchanged[param] = tuple(stored)   # drawn at its limit: leave it
+                continue
+            frozen[param] = _tidy_range(*_union_ranges(rngs))
+        if frozen:
+            self.scale(frozen)
+        if unchanged:
+            print(f"Already at their limits: {list(unchanged)}")
+        if full is None and frozen:
+            print("(Ranges estimated from the plotted values; install kaleido "
+                  "for the exact ones.)")
+        if kept:
+            print(f"Kept existing limits for {kept} (overwrite=False).")
+        not_frozen = {p: k for p, k in skipped.items() if p not in ranges}
+        if not_frozen:
+            print("Not frozen: " + ", ".join(f"'{p}' ({k} axis)"
+                                             for p, k in not_frozen.items()))
+        return {**unchanged, **frozen}
 
     # ------------------------------------------------------------------
     # Font Management
@@ -13231,7 +13822,11 @@ class UnichartNotebook:
 
         The custom :meth:`legend_entry` entries are added here too, so a new
         plotting method lists them without doing anything.
+
+        The figure's axis -> parameter map (for :meth:`freeze_scales`) is
+        carried onto the figure that comes out, in case a step copies it.
         """
+        axis_params = getattr(fig, _AXIS_PARAMS_ATTR, None)
         fig = self._apply_style(fig)
         fig = self._apply_grid(fig)
         entries = self._add_legend_entries(fig)
@@ -13252,6 +13847,8 @@ class UnichartNotebook:
             for tr in unlisted + entries:
                 tr.visible = True
         _guard_marker_interval(fig)
+        if fig is not None and axis_params is not None:
+            setattr(fig, _AXIS_PARAMS_ATTR, axis_params)
         self.last_fig = fig
         if self.static_images and fig is not None:
             # An image can't scroll: always render the whole legend.
@@ -14008,6 +14605,9 @@ class UnichartNotebook:
         # are drawn on the y-axis assigned to that variable.
         yref_for = {yi: ('y' if i == 0 else f'y{i+1}') for i, yi in enumerate(y_list)}
         legend_kw = self._line_legend_kwargs()
+        setattr(fig, _AXIS_PARAMS_ATTR,
+                {**({'xaxis': x} if isinstance(x, str) else {}),
+                 **{_ref_axis_key(ref): yi for yi, ref in yref_for.items()}})
 
         for col, lines in self.lines.items():
             if col == x:
@@ -14245,7 +14845,7 @@ class UnichartNotebook:
     @_uses_method_defaults
     def bar(self, x=None, y=None, markers=None, by='vars', barmode=None, agg=None,
             color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-            hspace=None, vspace=None, overlay_sets=None):
+            hspace=None, vspace=None, overlay_sets=None, subplot_queries=None):
         """
         Bar chart: one bar per (dataset, ``x`` category), whose height is the
         ``agg`` of ``y`` over the rows in that category.
@@ -14266,7 +14866,11 @@ class UnichartNotebook:
             'sets'      one subplot per dataset, bars colored by variable
                         ('datasets' is accepted as an alias).
             'dataset_x' one plot whose categories are the datasets, one bar and
-                        one y-axis per variable.
+                        one y-axis per variable. Each bar takes its set's
+                        formatting (``color``, ``fill``, ``alpha``,
+                        ``edge_color``/``edgewidth``, ``sig_figs``/``decimals``);
+                        the variables are told apart by a fill pattern (the
+                        first plain), shown in the legend beside the sets.
             Any other value raises ``ValueError``.
         barmode : {'group', 'stack'}
             Default 'group'. Not meaningful for ``by='dataset_x'`` (each
@@ -14279,8 +14883,9 @@ class UnichartNotebook:
             (one bar per row) for data that is already one row per category.
             Unknown values raise ``ValueError``.
         color : str, optional
-            Single bar color for ``by='vars'``. The other views color by
-            variable and ignore it with a warning.
+            Single bar color for ``by='vars'``. The other views ignore it
+            with a warning: ``by='sets'`` colors by variable, and
+            ``by='dataset_x'`` by set.
         suptitle, footer, figsize, ncols, nrows, suppress_legends
             The usual layout options. ``ncols``/``nrows`` do not apply to the
             single-panel ``by='dataset_x'`` view.
@@ -14290,6 +14895,29 @@ class UnichartNotebook:
             ``{bar set: overlay set(s)}`` pairing them with particular bar
             sets. See "Overlay sets" below. Ignored, with a warning, by
             ``by='dataset_x'``.
+        subplot_queries : list, optional
+            A query for each subplot's rows, as :meth:`plot` takes it: one
+            entry per subplot, each a query string like :meth:`query` takes,
+            or ``None`` for no query of its own. Each set's rows (overlay
+            sets' too) are narrowed by it before they are reduced with
+            ``agg``, on top of the set's own :meth:`query`. A set that can't
+            evaluate a query (a column it lacks) sits that subplot out; a
+            query no set can evaluate raises. Per ``by``:
+
+            - ``'vars'``: one entry per y subplot. With a single ``y``, each
+              entry gets its own panel of it, titled by its query, and the
+              ``markers`` paired with that variable go on each::
+
+                  uc.bar('PHASE', 'EGT', markers='EGT_LIMIT',
+                         subplot_queries=['ALT < 10000', 'ALT >= 10000'])
+
+            - ``'sets'``: one entry per bar set's panel, added to its title.
+              With a single bar set, each entry gets its own panel of it.
+            - ``'dataset_x'``: one group of datasets along the x-axis per
+              entry, labeled by its query ('all rows' for ``None``)::
+
+                  uc.bar(y=['EGT', 'FF'], by='dataset_x',
+                         subplot_queries=['PHASE == "climb"', 'PHASE == "cruise"'])
 
         ``barmode``, ``agg`` and ``suppress_legends`` fall back to the
         ``set_default_format`` defaults when not passed. ``x`` and ``y`` fall
@@ -14320,8 +14948,9 @@ class UnichartNotebook:
         y-axis; setting ``uc.y_label`` reverts to one shared y title on the
         first column. In a multi-panel chart, overlay columns pair positionally
         with the y variables: the i-th marker column draws only on the i-th y
-        variable's panel, attached to that variable's bars (extras fall back to
-        the first panel). So ``y=['EGT', 'RU'], markers=['EGT_LIMIT',
+        variable's panel (each of its panels, when ``subplot_queries`` gives it
+        several), attached to that variable's bars (extras fall back to the
+        first variable). So ``y=['EGT', 'RU'], markers=['EGT_LIMIT',
         'RU_LIMIT']`` puts each limit on its own variable's panel and scale.
         In ``by='sets'`` the pairing is the same, within each dataset's panel:
         the i-th tick/whisker sits on the i-th y variable's bar.
@@ -14393,14 +15022,17 @@ class UnichartNotebook:
             # caller's line.
             if ignored:
                 warnings.warn(f"bar(by='dataset_x') ignores {', '.join(ignored)}: "
-                              "the datasets are the x categories, each variable has "
-                              "its own axis and color, and there is a single panel.",
+                              "the datasets are the x categories, colored by set, "
+                              "each variable has its own axis, and there is a "
+                              "single panel.",
                               UserWarning, stacklevel=3)
         elif by in ('sets', 'datasets') and color is not None:
             warnings.warn("bar(by='sets') colors bars by variable and ignores color=; "
                           "use var_format(<variable>, color=...) instead.",
                           UserWarning, stacklevel=3)
 
+        # Stored form before the call is recorded, as in plot().
+        subplot_queries = _check_subplot_queries(subplot_queries)
         barmode = self._apply_default('barmode', barmode, 'group')
         agg = self._apply_default('agg', agg, 'mean')
         _resolve_agg(agg)                      # validate up front, before any drawing
@@ -14450,12 +15082,21 @@ class UnichartNotebook:
 
         categorical_x = x not in self.axis_limits
 
+        # by='vars' subplots: one per y, or with a single y one per query.
+        panel_y, subplot_titles = y_list, None
+        if subplot_queries and by == 'vars':
+            _, panel_y, _ = self._subplot_panels(x, y_list, None, subplot_queries, None)
+            panel_y = panel_y if isinstance(panel_y, list) else [panel_y]
+            subplot_titles = self._subplot_panel_titles(
+                [(x, yi) for yi in panel_y], None, subplot_queries)
+
         if by == 'dataset_x':
             fig = unibar_datasets_as_x(
                 list_of_datasets=self.sets, y=y_list, agg=agg, markers=markers,
                 variable_formats=self.variable_formats,         # <-- pass through
                 suptitle=suptitle or self.suptitle, figsize=figsize,
-                darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True
+                darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
+                subplot_queries=subplot_queries,
             )
             if fig:
                 fig = self._apply_decorations(fig, [], y_list, 'global', 1)
@@ -14471,11 +15112,13 @@ class UnichartNotebook:
                 figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, return_axes=True,
                 overlay_sets=overlay_datasets, overlay_anchors=overlay_anchors,
+                subplot_queries=subplot_queries,
                 **self._spacing_kwargs(hspace, vspace),
             )
         else:
             fig = unibar(
-                list_of_datasets=self.sets, x=x, y=y, markers=markers,
+                list_of_datasets=self.sets, x=x, y=panel_y, markers=markers,
+                subplot_titles=subplot_titles, subplot_queries=subplot_queries,
                 variable_formats=self.variable_formats,         # <-- pass through
                 barmode=barmode, color=color, agg=agg, categorical_x=categorical_x,
                 suptitle=suptitle or self.suptitle, xlabel=self.x_label, ylabel=self.y_label,
@@ -14489,14 +15132,19 @@ class UnichartNotebook:
             if x in self.axis_limits:
                 fig.update_xaxes(range=self.axis_limits[x])
 
-            n_items = len(active_sets) if by in ['sets', 'datasets'] else len(y_list)
+            if by in ['sets', 'datasets']:
+                n_items = (len(subplot_queries)
+                           if subplot_queries and len(active_sets) == 1
+                           else len(active_sets))
+            else:
+                n_items = len(panel_y)
             calc_ncols = max(1, _calc_grid(n_items, nrows, ncols)[1])
 
             # Overlay columns (markers=) share the bar's y-axis, so a scale()
             # on one of them widens that axis (unioned with the bar variable's
             # own scale) rather than being ignored. In the by='sets' view every
             # overlay rides the shared axis; in by='vars' each overlay pairs
-            # positionally with one y variable and widens only that panel.
+            # positionally with one y variable and widens only its panels.
             if by in ['sets', 'datasets']:
                 marker_lims = [self.axis_limits[m] for m in markers_list if m in self.axis_limits]
                 primary_y = y_list[0]
@@ -14504,11 +15152,12 @@ class UnichartNotebook:
                 if yr is not None:
                     fig.update_yaxes(range=yr)
             else:
-                for idx, yi in enumerate(y_list):
+                y_vars = list(dict.fromkeys(y_list))
+                for idx, yi in enumerate(panel_y):
                     paired_lims = [self.axis_limits[m]
                                    for m_idx, m in enumerate(markers_list)
                                    if m in self.axis_limits
-                                   and (m_idx if m_idx < len(y_list) else 0) == idx]
+                                   and y_vars[m_idx if m_idx < len(y_vars) else 0] == yi]
                     yr = _union_ranges([self.axis_limits.get(yi)] + paired_lims)
                     if yr is not None:
                         r = (idx // calc_ncols) + 1
@@ -14516,7 +15165,7 @@ class UnichartNotebook:
                         fig.update_yaxes(range=yr, row=r, col=c)
 
             dec_mode = 'sets' if by in ['sets', 'datasets'] else 'vars'
-            dec_items = [(x, yi) for yi in y_list] if dec_mode == 'vars' else None
+            dec_items = [(x, yi) for yi in panel_y] if dec_mode == 'vars' else None
             fig = self._apply_decorations(fig, [], y_list, dec_mode, calc_ncols, dec_items)
 
             fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
@@ -16504,7 +17153,7 @@ class UnichartNotebook:
         embed_session : False | 'all' | True
             ``False`` (default): plain image, no metadata. ``'all'``: embed
             every set's rows so the image is fully self-contained. ``True``:
-            like :meth:`save_session` — sets loaded from a file that still
+            like ``save_session(data=True)`` — sets loaded from a file that still
             exists are stored as a file reference (smaller image, but
             replotting needs the file). Ignored when ``filename`` isn't a PNG.
         parms : str | list of str, optional
@@ -16537,7 +17186,7 @@ class UnichartNotebook:
 
     save_png_defaults = _method_defaults_setter(save_png, "scale=2, embed_session='all'")
 
-    def _embed_png_session(self, filename, embed_data, image_kwargs, parms=None):
+    def _embed_png_session(self, filename, data_mode, image_kwargs, parms=None):
         """Write the current session + last plot call into the PNG at
         ``filename`` (see :func:`png_embed_text`). Returns a note for the
         save message, empty if the file isn't a PNG."""
@@ -16545,7 +17194,7 @@ class UnichartNotebook:
             data = fh.read()
         if not data.startswith(_PNG_SIGNATURE):
             return ''
-        session, stats = self._build_session(embed_data, Path(filename),
+        session, stats = self._build_session(data_mode, Path(filename),
                                              plot_call=self._last_plot_call, parms=parms)
         session['image'] = {k: v for k, v in image_kwargs.items() if v is not None}
         text = json.dumps(session, separators=(',', ':'),
@@ -17207,6 +17856,35 @@ class UnichartNotebook:
 
         return legend_kw
 
+    @staticmethod
+    def _decoration_axis_params(fig, x_list, y_list, mode, plot_items, item_refs):
+        """``{axis layout key: parameter}`` for a figure, from the arguments
+        :meth:`_apply_decorations` gets.
+
+        'vars' with ``plot_items``: each item names its panel's ``(x, y)``
+        (None for an axis showing no parameter). 'global' (``by='dataset_x'``):
+        one y axis per variable, in order; the x axis holds the datasets.
+        Otherwise ('sets'): every panel shows the same pair, so a lone x or y
+        parameter is on every x or y axis; several sharing one axis map to
+        none of them."""
+        params = {}
+        if mode == 'vars' and plot_items:
+            for idx, (xi, yi) in enumerate(plot_items):
+                xref, yref = item_refs(idx)
+                if xi is not None:
+                    params[_ref_axis_key(xref)] = xi
+                if yi is not None:
+                    params[_ref_axis_key(yref)] = yi
+        elif mode == 'global':
+            for idx, yi in enumerate(y_list):
+                params['yaxis' if idx == 0 else f'yaxis{idx + 1}'] = yi
+        else:
+            for letter, names in (('x', x_list), ('y', y_list)):
+                if len(names) == 1:
+                    for key in _layout_axis_keys(fig, letter):
+                        params[key] = names[0]
+        return params
+
     def _apply_decorations(self, fig, x_vars, y_vars, mode, calc_ncols, plot_items=None,
                            highlight_layer='below', refs=None):
         """
@@ -17231,6 +17909,13 @@ class UnichartNotebook:
                 return refs[idx]
             r, c = (idx // calc_ncols) + 1, (idx % calc_ncols) + 1
             return _subplot_refs(r, c, calc_ncols)
+
+        # Every Cartesian plot method comes through here with the same
+        # parameter -> panel resolution the decorations need, so the figure's
+        # axis -> parameter map (for freeze_scales) is recorded here too.
+        setattr(fig, _AXIS_PARAMS_ATTR,
+                self._decoration_axis_params(fig, x_list, y_list, mode,
+                                             plot_items, _item_refs))
 
         legend_kw = self._line_legend_kwargs()
 

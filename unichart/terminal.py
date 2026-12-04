@@ -1800,6 +1800,10 @@ def _register(app, uc, session, uploads, board_title, dcc, html, ctx,
         if trigger == 'term-upload':
             if not upload_contents:
                 return nothing
+            # Sessions dropped alongside data run after it, whatever order the
+            # browser listed the files in: a formatting-only session goes onto
+            # the sets that are loaded, the same order the command line uses.
+            session_commands = []
             for contents, name in zip(upload_contents, upload_names or []):
                 try:
                     raw = _upload_bytes(contents)
@@ -1814,7 +1818,7 @@ def _register(app, uc, session, uploads, board_title, dcc, html, ctx,
                 # frame-shaped and a PNG would not survive a to_csv.
                 if sniff_session(raw) is not None:
                     path.write_bytes(raw)
-                    commands.append(f'uc.load_session({str(path)!r})')
+                    session_commands.append(f'uc.load_session({str(path)!r})')
                     continue
                 # A type with a reader registered on the notebook (a built-in
                 # one it overrides included), or one the board can't read in
@@ -1839,6 +1843,7 @@ def _register(app, uc, session, uploads, board_title, dcc, html, ctx,
                 # load — and so re-running it from history actually works.
                 frame.to_csv(path, index=False)
                 commands.append(f'uc.load({str(path)!r})')
+            commands.extend(session_commands)
         elif isinstance(trigger, dict) and trigger.get('type') == 'term-example':
             if not any(example_clicks or []):
                 return nothing
@@ -1862,8 +1867,13 @@ def _register(app, uc, session, uploads, board_title, dcc, html, ctx,
             # not a file left on whichever machine is running the server. Named
             # after the board because the uploads dir is per *process*, and two
             # explore() calls in one notebook share it.
+            # data='embed': the download has to reopen on its own, on a board
+            # with nothing loaded, so it cannot be formatting alone — nor file
+            # references, since dropped data was read from the uploads dir,
+            # which does not outlive this process.
             save_path = uploads / f'{_slug(board_title)}-session.json'
-            commands.append(f'uc.save_session({str(save_path)!r})')
+            commands.append(
+                f"uc.save_session({str(save_path)!r}, data='embed')")
         else:
             if not (source or '').strip():
                 return nothing

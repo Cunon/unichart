@@ -136,7 +136,7 @@ def test_json_session_records_and_replays_the_plot_call(tmp_path):
     nb, _ = _notebook(tmp_path)
     path = tmp_path / 's.json'
     with redirect_stdout(io.StringIO()):
-        nb.save_session(str(path))
+        nb.save_session(str(path), data=True)
 
     assert json.loads(path.read_text())['plot_call']['method'] == 'plot'
 
@@ -154,7 +154,7 @@ def test_replay_survives_kwargs_json_cannot_round_trip(tmp_path):
     with redirect_stdout(io.StringIO()):
         nb.plot('t', ['temp', 'press'], figsize=(10, 6), legend='above')
         path = tmp_path / 's.json'
-        nb.save_session(str(path))
+        nb.save_session(str(path), data=True)
 
         restored = UnichartNotebook()
         restored.load_session(str(path))
@@ -174,7 +174,7 @@ def test_unreplayable_plot_call_warns_instead_of_raising(tmp_path):
     nb, _ = _notebook(tmp_path)
     path = tmp_path / 's.json'
     with redirect_stdout(io.StringIO()):
-        nb.save_session(str(path))
+        nb.save_session(str(path), data=True)
 
     session = json.loads(path.read_text())
     session['plot_call']['kwargs']['figsize'] = 'not a size'
@@ -194,10 +194,193 @@ def test_parms_whitelist_keeps_the_plotted_columns(tmp_path):
     with redirect_stdout(io.StringIO()):
         nb.sets[0]['derived'] = nb.sets[0]['temp'] * 2    # force embedding
         path = tmp_path / 's.json'
-        nb.save_session(str(path), parms=['derived'])
+        nb.save_session(str(path), data=True, parms=['derived'])
     frame = json.loads(path.read_text())['sets'][0]['source']['frame']
     for needed in ('t', 'temp', 'press'):
         assert needed in frame['columns'], f'{needed} is plotted and must survive'
+
+
+# ---------------------------------------------------------------------------
+# Formatting-only sessions (the default)
+# ---------------------------------------------------------------------------
+
+def _styled(tmp):
+    """Two loaded sets with formatting worth saving, and a plot drawn."""
+    nb, csv = _notebook(tmp, plot=False)
+    with redirect_stdout(io.StringIO()):
+        nb.load_df(_frame() * 2, title='doubled')
+        nb.sets[0].color = 'red'
+        nb.sets[0].title = 'baseline'
+        nb.sets[1].linestyle = 'dash'
+        nb.sets[1].query = 't > 4'
+        nb.sets[1].delta_sets = {'base': 0, 'study': 1}
+        nb.plot('t', 'temp')
+    return nb, csv
+
+
+def test_default_session_is_formatting_only(tmp_path):
+    nb, csv = _styled(tmp_path)
+    path = tmp_path / 's.json'
+    out = io.StringIO()
+    with redirect_stdout(out):
+        nb.save_session(str(path))
+    assert 'formatting for 2 set(s), no data' in out.getvalue()
+
+    text = path.read_text()
+    session = json.loads(text)
+    assert sniff_session(path) == 'json'
+    assert [e['index'] for e in session['sets']] == [0, 1]
+    assert all('source' not in e for e in session['sets']), 'no rows, no paths'
+    assert str(csv) not in text and 'runs.csv' not in text
+    assert session['sets'][0]['format']['color'] == 'red'
+    assert session['plot_call']['method'] == 'plot'
+
+
+def test_formatting_session_applies_to_loaded_sets(tmp_path):
+    nb, csv = _styled(tmp_path)
+    path = tmp_path / 's.json'
+    with redirect_stdout(io.StringIO()):
+        nb.save_session(str(path))
+
+        fresh = UnichartNotebook()
+        fresh.load(str(csv))
+        fresh.load_df(_frame() * 2, title='other name')
+        fresh.sets[1].query = 't > 100'            # the session's replaces it
+        touched = fresh.load_session(str(path))
+
+    assert len(fresh.sets) == 2, 'nothing is appended'
+    assert touched == fresh.sets
+    assert fresh.sets[0].color == 'red' and fresh.sets[0].title == 'baseline'
+    assert fresh.sets[1].linestyle == 'dash' and fresh.sets[1].title == 'doubled'
+    assert fresh.sets[1].query == 't > 4'
+    assert len(fresh.sets[1].df) == len(nb.sets[1].df)
+    # How a set was built is the loaded set's own business.
+    assert fresh.sets[1].delta_sets is None
+    assert fresh.last_fig is not None and fresh.last_x == 't'
+    assert len(fresh.last_fig.data) == len(nb.last_fig.data)
+
+
+def test_formatting_session_reports_sets_that_are_not_loaded(tmp_path):
+    nb, csv = _styled(tmp_path)
+    path = tmp_path / 's.json'
+    with redirect_stdout(io.StringIO()):
+        nb.save_session(str(path))
+
+    # One set where the session formats two.
+    out = io.StringIO()
+    with redirect_stdout(out):
+        fresh = UnichartNotebook()
+        fresh.load(str(csv))
+        touched = fresh.load_session(str(path), replay=False)
+    assert len(touched) == 1 and fresh.sets[0].color == 'red'
+    assert 'formats 1 set(s) that are not loaded (index [1])' in out.getvalue()
+
+    # Nothing loaded: the notebook formatting still lands, nothing is replayed.
+    out = io.StringIO()
+    with redirect_stdout(out):
+        nb.toggle_darkmode(True)
+        nb.save_session(str(path))
+        empty = UnichartNotebook()
+        assert empty.load_session(str(path)) == []
+    assert not empty.sets and empty.last_fig is None
+    assert empty.darkmode is True
+    assert 'load the data first' in out.getvalue()
+    assert 'could not replay' not in out.getvalue()
+
+
+def test_formatting_session_keeps_what_a_set_cannot_take(tmp_path):
+    """A query or order column the loaded set lacks costs a warning only."""
+    nb, _ = _styled(tmp_path)
+    path = tmp_path / 's.json'
+    with redirect_stdout(io.StringIO()):
+        nb.sets[0].query = 'press > 1'
+        nb.sets[0].order = 'press'
+        nb.save_session(str(path))
+
+    out = io.StringIO()
+    with redirect_stdout(out):
+        fresh = UnichartNotebook()
+        fresh.load_df(_frame().drop(columns='press'), title='narrow')
+        fresh.sets[0].query = 't > 2'
+        fresh.load_session(str(path), replay=False)
+    assert fresh.sets[0].query == 't > 2' and len(fresh.sets[0].df) == 17
+    assert fresh.sets[0].order is None
+    assert fresh.sets[0].color == 'red'
+    assert 'could not restore query' in out.getvalue()
+    assert "order column 'press'" in out.getvalue()
+
+
+def test_formatting_session_leaves_the_data_as_loaded(tmp_path):
+    """No downcast from a saved float32 flag, no unfiltered set from a query
+    that matches nothing here."""
+    nb, _ = _styled(tmp_path)
+    path = tmp_path / 's.json'
+    with redirect_stdout(io.StringIO()):
+        nb.float32 = True
+        nb.sets[0].query = 't > 10'
+        nb.save_session(str(path))
+
+        fresh = UnichartNotebook()
+        fresh.load_df(_frame().head(5), title='short')     # t stops at 4
+        fresh.load_session(str(path), replay=False)
+    assert fresh.float32 is False
+    assert fresh._combined_df['temp'].dtype == np.float64
+    assert fresh.sets[0].query == 't > 10'
+    assert fresh.sets[0].select is False, 'not drawn whole under a filter'
+
+
+def test_data_options_and_older_sessions_still_reload(tmp_path):
+    nb, csv = _styled(tmp_path)
+    kinds = {}
+    for option in ('link', True, 'embed'):
+        path = tmp_path / f'{option}.json'
+        with redirect_stdout(io.StringIO()):
+            nb.save_session(str(path), data=option)
+        kinds[option] = [e.get('source', {}).get('kind')
+                         for e in json.loads(path.read_text())['sets']]
+    assert kinds == {'link': ['file'],               # the in-memory set is skipped
+                     True: ['file', 'embedded'],
+                     'embed': ['embedded', 'embedded']}
+
+    # embed_data is the earlier spelling of data.
+    old = tmp_path / 'old.json'
+    with redirect_stdout(io.StringIO()):
+        nb.save_session(str(old), embed_data='all')
+    session = json.loads(old.read_text())
+    assert [e['source']['kind'] for e in session['sets']] == ['embedded'] * 2
+
+    # A version-1 file: no 'index' on its entries, data in every one.
+    session['unichart_session'] = 1
+    for entry in session['sets']:
+        del entry['index']
+    old.write_text(json.dumps(session))
+    with redirect_stdout(io.StringIO()):
+        fresh = UnichartNotebook()
+        fresh.load_df(_frame(), title='already here')
+        created = fresh.load_session(str(old))
+    assert [ds.index for ds in created] == [1, 2], 'data sessions still append'
+    assert fresh.sets[1].color == 'red' and fresh.sets[0].color != 'red'
+    assert fresh.sets[2].delta_sets == {'base': 1, 'study': 2}
+
+    try:
+        nb.save_session(str(old), data='everything')
+    except ValueError as exc:
+        assert 'Invalid data option' in str(exc)
+    else:
+        raise AssertionError('an unknown data option must be refused')
+
+
+def test_save_session_flag_ties_data_in_on_request(tmp_path):
+    _, csv = _notebook(tmp_path, plot=False)
+    out = tmp_path / 'board.json'
+    with redirect_stdout(io.StringIO()):
+        assert cli.main([str(csv), '--save-session', str(out)]) == 0
+    assert 'source' not in json.loads(out.read_text())['sets'][0]
+    with redirect_stdout(io.StringIO()):
+        assert cli.main([str(csv), '--save-session', str(out),
+                         '--session-data', 'embed']) == 0
+    assert json.loads(out.read_text())['sets'][0]['source']['kind'] == 'embedded'
+    assert '--session-data' in cli.complete('unichart --session-')
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +443,8 @@ def test_polar_panels_complete_and_draw_a_z(tmp_path):
     nb, csv = _notebook(tmp_path, plot=False)
     assert 'polar:' in cli.complete('unichart --panel pol')
     line = f'unichart {csv} --panel polar:t:temp:'
-    assert cli.complete(line) == cli.complete(line.replace('polar', 'contour'))
+    assert cli.complete(line) == cli.complete(
+        f'unichart {csv} --panel contour:t:temp:')
     assert cli.complete(line), 'no z candidates offered'
     with redirect_stdout(io.StringIO()):
         cli._draw_panels(nb, [{'method': 'polar', 'x': 't', 'y': ['temp'], 'z': 'press'}])
@@ -397,7 +581,7 @@ def test_info_reports_a_plot_call_that_would_not_replay(tmp_path):
     nb, _ = _notebook(tmp_path)
     session = tmp_path / 's.json'
     with redirect_stdout(io.StringIO()):
-        nb.save_session(str(session))
+        nb.save_session(str(session), data=True)
     payload = json.loads(session.read_text())
     payload['plot_call']['kwargs']['figsize'] = 'not a size'
     session.write_text(json.dumps(payload))
@@ -426,7 +610,7 @@ def test_info_on_a_session_reports_its_plot_call(tmp_path):
     nb, _ = _notebook(tmp_path)
     session = tmp_path / 's.json'
     with redirect_stdout(io.StringIO()):
-        nb.save_session(str(session))
+        nb.save_session(str(session), data=True)
 
     out = io.StringIO()
     with redirect_stdout(out):

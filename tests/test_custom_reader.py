@@ -191,7 +191,7 @@ def test_sets_from_a_custom_reader_are_embedded_in_sessions(tmp_path):
     _quiet(uc.load, [str(dat), str(csv)])
 
     session = tmp_path / 's.json'
-    _quiet(uc.save_session, str(session))
+    _quiet(uc.save_session, str(session), data=True)
     kinds = [e['source']['kind'] for e in json.loads(session.read_text())['sets']]
     assert kinds == ['embedded', 'file'], 'only the custom-read set is embedded'
 

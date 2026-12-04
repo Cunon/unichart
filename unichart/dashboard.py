@@ -1393,7 +1393,9 @@ def explore(uc=None, data=None, sessions=None, panels=None, title=None,
         ``embed_session``) restored at startup, as visible
         ``uc.load_session(...)`` commands — so the board
         opens on the plot the session recorded, in the theme it was saved in.
-        Restored after ``data``, and before ``panels``.
+        Restored after ``data``, and before ``panels``: a formatting-only
+        session (the ``save_session`` default) goes onto the sets ``data``
+        and ``uc`` already hold.
     dark : bool, optional
         Force the plot theme, overriding whatever a restored session carries.
         None (default) lets the session decide; with no session the board's

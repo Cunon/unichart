@@ -140,6 +140,221 @@ def test_subplot_queries():
         raise AssertionError('a query no set can evaluate should raise')
 
 
+def test_get_scales():
+    """get_scales returns scale()'s limits as a copy, optionally narrowed to
+    some parameters, in a form scale() takes back."""
+    nb = _notebook()
+    assert nb.get_scales() == {}
+    with redirect_stdout(io.StringIO()):
+        nb.scale('egt_c', (0, 1000))
+        nb.scale(['rpm', 'torque_nm'], [500, 6000])
+    assert nb.get_scales() == {'egt_c': (0, 1000), 'rpm': (500, 6000),
+                               'torque_nm': (500, 6000)}
+    assert nb.get_scales('rpm') == {'rpm': (500, 6000)}
+    assert nb.get_scales(['egt_c', 'no_limit']) == {'egt_c': (0, 1000)}
+
+    scales = nb.get_scales()
+    scales['egt_c'] = (1, 2)
+    del scales['rpm']
+    assert nb.axis_limits['egt_c'] == (0, 1000) and 'rpm' in nb.axis_limits
+
+    other = _notebook()
+    with redirect_stdout(io.StringIO()):
+        other.scale(nb.get_scales())
+    assert other.get_scales() == nb.get_scales()
+
+
+def test_scale_takes_a_dict():
+    """scale() takes a dict of parameter -> range, where 'reset' / None clears
+    that one; a bad entry raises before any limit changes."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.scale({'egt_c': (0, 1000), 'rpm': [500, 6000]})
+        assert nb.get_scales() == {'egt_c': (0, 1000), 'rpm': (500, 6000)}
+        nb.scale({'egt_c': 'reset', 'rpm': None, 'torque_nm': (0, 400)})
+    assert nb.get_scales() == {'torque_nm': (0, 400)}
+
+    for bad in ({'egt_c': (0, 1000), 'rpm': (1, 2, 3)}, {'egt_c': (0, 1000), 'rpm': 'auto'}):
+        with redirect_stdout(io.StringIO()):
+            with pytest.raises(ValueError, match='rpm'):
+                nb.scale(bad)
+        assert nb.get_scales() == {'torque_nm': (0, 400)}
+    with pytest.raises(TypeError):
+        nb.scale({'egt_c': (0, 1)}, (0, 1))
+    with pytest.raises(TypeError):
+        nb.scale('egt_c')
+
+
+def _redraw_carries(nb, call, frozen):
+    """Redraw ``call`` and check every axis showing a frozen parameter now
+    carries its frozen range (a marginal strip follows its main panel via
+    ``matches`` instead)."""
+    with redirect_stdout(io.StringIO()):
+        call(nb)
+    fig = nb.last_fig
+    seen = set()
+    for key, param in getattr(fig, '_uc_axis_params', {}).items():
+        if param not in frozen:
+            continue
+        ax = fig.layout[key]
+        if ax.matches:
+            continue
+        assert tuple(ax.range) == frozen[param], (key, param, ax.range, frozen[param])
+        seen.add(param)
+    assert seen == set(frozen), (seen, frozen)
+
+
+def test_freeze_scales_round_trip():
+    """For every plot method, freeze_scales stores a limit for each parameter
+    on a numeric Cartesian axis, and redrawing uses exactly those limits;
+    category axes are left alone and polar / table freeze nothing."""
+    for name, call in PLOT_CALLS.items():
+        nb = _notebook()
+        with redirect_stdout(io.StringIO()):
+            call(nb)
+            frozen = nb.freeze_scales(exact=False)
+        if name in ('polar', 'table'):
+            assert frozen == {} and nb.get_scales() == {}, name
+            continue
+        assert frozen and nb.get_scales() == frozen, name
+        assert 'phase' not in frozen, name     # bar / box category axis
+        _redraw_carries(nb, call, frozen)
+
+
+FREEZE_EXTRA_CALLS = {
+    'plot sets': lambda nb: nb.plot(x='time_s', y='rpm', by='sets'),
+    'bar sets': lambda nb: nb.bar(x='phase', y='fuel_kgh', agg='mean', by='sets'),
+    'box sets': lambda nb: nb.box(x='phase', y='eta_pct', by='sets'),
+    'histogram sets': lambda nb: nb.histogram(x='cht_c', by='sets'),
+    'contour sets': lambda nb: nb.contour(x='rpm', y='torque_nm', z='eta_pct', by='sets'),
+    'bar dataset_x': lambda nb: nb.bar(y=['fuel_kgh', 'egt_c'], by='dataset_x'),
+    'box dataset_x': lambda nb: nb.box(y=['fuel_kgh', 'egt_c'], by='dataset_x'),
+}
+
+
+def test_freeze_scales_round_trip_by_sets_and_dataset_x():
+    """by='sets' panels share one parameter pair, and by='dataset_x' has one
+    y axis per variable: each is frozen and a redraw carries it."""
+    expected = {'plot sets': {'time_s', 'rpm'}, 'bar sets': {'fuel_kgh'},
+                'box sets': {'eta_pct'}, 'histogram sets': {'cht_c'},
+                'contour sets': {'rpm', 'torque_nm'},
+                'bar dataset_x': {'fuel_kgh', 'egt_c'},
+                'box dataset_x': {'fuel_kgh', 'egt_c'}}
+    for name, call in FREEZE_EXTRA_CALLS.items():
+        nb = _notebook()
+        with redirect_stdout(io.StringIO()):
+            call(nb)
+            frozen = nb.freeze_scales(exact=False)
+        assert set(frozen) == expected[name], (name, frozen)
+        _redraw_carries(nb, call, frozen)
+
+
+def test_freeze_scales_keeps_limits_already_drawn():
+    """Freezing a plot drawn at stored limits leaves them unchanged: a
+    reversed limit on two subplots, and a marginal plot whose strips would
+    otherwise widen the main panel's limit."""
+    cases = [
+        (lambda nb: nb.scale('time_s', (600, 0)),
+         lambda nb: nb.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2)),
+        (lambda nb: nb.scale('rpm', (1000, 2000)),
+         lambda nb: nb.plot_marginal(x='rpm', y='torque_nm')),
+    ]
+    for setup, call in cases:
+        nb = _notebook()
+        with redirect_stdout(io.StringIO()):
+            setup(nb)
+            call(nb)
+            before = nb.get_scales()
+            nb.freeze_scales(exact=False)
+        assert all(nb.get_scales()[k] == v for k, v in before.items()), nb.get_scales()
+
+
+def test_freeze_scales_reads_axes_not_titles():
+    """The axis -> parameter map doesn't depend on axis titles: an x_label
+    rename and a histogram (no x title, a 'Count' y axis) freeze the right
+    parameters, and only those."""
+    nb = _notebook()
+    nb.x_label = 'Time [s]'
+    with redirect_stdout(io.StringIO()):
+        nb.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2)
+        frozen = nb.freeze_scales(exact=False)
+    assert set(frozen) == {'time_s', 'rpm', 'cht_c'}
+
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.histogram(x='cht_c', nbins=40)
+        frozen = nb.freeze_scales(exact=False)
+    assert set(frozen) == {'cht_c'}
+    lo, hi = frozen['cht_c']
+    data = pd.concat([d.cols(['cht_c'])['cht_c'] for d in nb.sets if d.select])
+    assert lo <= data.min() and hi >= data.max()
+
+
+def test_freeze_scales_options():
+    """column narrows what is frozen, overwrite=False keeps existing limits,
+    and with no plot drawn nothing happens."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        assert nb.freeze_scales() == {}
+        nb.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2)
+        assert set(nb.freeze_scales('rpm', exact=False)) == {'rpm'}
+        assert set(nb.get_scales()) == {'rpm'}
+        nb.scale('rpm', (0, 1))
+        frozen = nb.freeze_scales(['rpm', 'cht_c', 'not_drawn'], overwrite=False,
+                                  exact=False)
+    assert set(frozen) == {'cht_c'} and nb.get_scales('rpm') == {'rpm': (0, 1)}
+
+
+def test_freeze_scales_falls_back_without_kaleido():
+    """When the figure can't be rendered, the default estimates the ranges
+    from the plotted values and says so; exact=True raises instead."""
+    def broken(self, *a, **k):
+        raise RuntimeError('no browser')
+    saved = go.Figure.full_figure_for_development
+    go.Figure.full_figure_for_development = broken
+    try:
+        nb = _notebook()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            nb.plot(x='time_s', y='rpm')
+            frozen = nb.freeze_scales()
+        assert set(frozen) == {'time_s', 'rpm'} and 'estimated' in out.getvalue()
+        with redirect_stdout(io.StringIO()):
+            with pytest.raises(RuntimeError, match='kaleido'):
+                nb.freeze_scales(exact=True)
+    finally:
+        go.Figure.full_figure_for_development = saved
+
+
+def test_freeze_scales_exact():
+    """With kaleido, the frozen ranges are the ones Plotly drew, and a redraw
+    uses them. Skipped where kaleido can't render."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2)
+    try:
+        full = nb.last_fig.full_figure_for_development(warn=False)
+    except Exception as err:
+        pytest.skip(f'kaleido cannot render here: {err}')
+    with redirect_stdout(io.StringIO()):
+        frozen = nb.freeze_scales(exact=True)
+    for key, param in (('xaxis', 'time_s'), ('yaxis', 'rpm'), ('yaxis2', 'cht_c')):
+        drawn = full.layout[key].range
+        # Rounded to ~5 significant digits of the span, not of each end.
+        assert np.allclose(frozen[param], drawn, rtol=0,
+                           atol=abs(drawn[1] - drawn[0]) * 1e-4), param
+    _redraw_carries(nb, lambda n: n.plot(x='time_s', y=['rpm', 'cht_c'], ncols=2),
+                    frozen)
+
+    # Legend-only traces (suppress_legends) still count: Plotly's own
+    # autorange would skip them and leave a near-empty axis.
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.plot(x='time_s', y='rpm', suppress_legends=True)
+        hidden = nb.freeze_scales(exact=True)
+    assert np.allclose(hidden['rpm'], frozen['rpm'], rtol=0.05), (hidden, frozen)
+
+
 def test_subplot_scales():
     """Per-subplot ranges, keyed by parameter like scale(), override scale()
     on whichever axis shows the parameter: None keeps scale()'s limit and
@@ -477,7 +692,7 @@ def test_custom_legend_entries_session():
     with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
         path = Path(tmp) / 'session.json'
         nb.plot(x='time_s', y='cht_c')
-        nb.save_session(path)
+        nb.save_session(path, data=True)
         fresh = UnichartNotebook()
         fresh.load_session(path)
         assert fresh.legend_entries == nb.legend_entries
@@ -662,7 +877,7 @@ def test_session_round_trip():
         nb.color(0, 'red')
         nb.plot(x='time_s', y='rpm')
         path = Path(tmp) / 'session.json'
-        nb.save_session(path)
+        nb.save_session(path, data=True)
 
         fresh = UnichartNotebook()
         fresh.set_copy_buttons(False)
@@ -729,7 +944,7 @@ def _session_copy(nb):
     """A fresh notebook restored from ``nb``'s saved session."""
     with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
         path = Path(tmp) / 'session.json'
-        nb.save_session(path)
+        nb.save_session(path, data=True)
         fresh = UnichartNotebook()
         fresh.load_session(path)
     return fresh
@@ -930,7 +1145,7 @@ def test_plot_size_in_sessions():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'session.json'
         with redirect_stdout(io.StringIO()):
-            nb.save_session(path)
+            nb.save_session(path, data=True)
         saved = json.loads(path.read_text(encoding='utf-8'))
         state = saved['notebook']
         assert state['plot_size_in'] == [4.6, 3]
@@ -1025,7 +1240,7 @@ def test_session_skips_a_bad_attribute_value():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'session.json'
         with redirect_stdout(io.StringIO()):
-            nb.save_session(path)
+            nb.save_session(path, data=True)
         session = json.loads(path.read_text(encoding='utf-8'))
         session['notebook']['figsize'] = 'big'
         path.write_text(json.dumps(session), encoding='utf-8')
@@ -1207,7 +1422,7 @@ def test_method_defaults_in_sessions():
         path = Path(tmp) / 'session.json'
         out = io.StringIO()
         with redirect_stdout(out):
-            nb.save_session(path)
+            nb.save_session(path, data=True)
         assert 'bar_defaults(agg=...) not saved' in out.getvalue()
         session = json.loads(path.read_text(encoding='utf-8'))
         state = session['notebook']
@@ -1393,6 +1608,149 @@ def test_bar_overlay_sets_follow_var_format_style():
         fig = nb.bar(x='phase', y='fuel_kgh', overlay_sets=1)
     mark, = [t for t in fig.data if t.type == 'scatter']
     assert mark.marker.symbol != 'line-ew'                  # back to the set's marker
+
+
+def test_bar_stack_actually_stacks():
+    """barmode='stack' leaves the bars without offsetgroups (which would put
+    them side by side whatever the layout says); 'group' keeps them."""
+    nb = _notebook()
+    nb.select([0, 3])
+    for by, y in (('vars', 'fuel_kgh'), ('sets', ['fuel_kgh', 'eta_pct'])):
+        with redirect_stdout(io.StringIO()):
+            fig = nb.bar(x='phase', y=y, by=by, barmode='stack')
+        bars = [t for t in fig.data if t.type == 'bar']
+        assert fig.layout.barmode == 'stack' and bars
+        assert all(t.offsetgroup is None and t.alignmentgroup is None for t in bars), by
+        with redirect_stdout(io.StringIO()):
+            fig = nb.bar(x='phase', y=y, by=by, barmode='group')
+        bars = [t for t in fig.data if t.type == 'bar']
+        assert all(t.offsetgroup and t.alignmentgroup == 'bars' for t in bars), by
+
+
+def test_bar_dataset_x_carries_set_formatting():
+    """by='dataset_x' bars take their set's color, fill, alpha, edge and hover
+    precision; variables are told apart by pattern, each with a legend
+    swatch, and a set's legend entry toggles all of its bars."""
+    nb = _notebook()
+    nb.sets[1].alpha = 0.5
+    nb.sets[2].fill = False
+    nb.sets[3].sig_figs = 3
+    nb.var_format('egt_c', color='crimson')
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar(y=['fuel_kgh', 'egt_c'], by='dataset_x')
+    bars = [t for t in fig.data if t.type == 'bar' and len(t.y) and t.y[0] != 0]
+    by_set = {}
+    for t in bars:
+        by_set.setdefault(t.name, []).append(t)
+    assert set(by_set) == {d.title_format for d in nb.sets}
+    for ds in nb.sets:
+        traces = by_set[ds.title_format]
+        assert len(traces) == 2 and {t.legendgroup for t in traces} == {f'group_{ds.index}'}
+        assert sum(bool(t.showlegend) for t in traces) == 1
+        plain, hatched = traces
+        assert not plain.marker.pattern.shape and hatched.marker.pattern.shape == '/'
+        if ds.fill:
+            assert plain.marker.color == ds.color
+        else:
+            assert plain.marker.line.color == ds.color
+    assert by_set[nb.sets[1].title_format][0].opacity == 0.5
+    assert '.3g' in by_set[nb.sets[3].title_format][0].hovertemplate
+    swatches = [t for t in fig.data if t.name in ('fuel_kgh', 'egt_c')]
+    assert [t.showlegend for t in swatches] == [None, None]   # default: listed
+    # A var_format color tints its axis, not the bars.
+    assert fig.layout.yaxis2.tickfont.color == 'crimson'
+    assert fig.layout.yaxis.tickfont.color is None
+
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar(y='fuel_kgh', by='dataset_x')
+    assert all(t.name != 'fuel_kgh' for t in fig.data)        # no swatch for one y
+
+
+def test_bar_subplot_queries_by_vars():
+    """Each panel reduces only the rows its query matches; a single y gets a
+    panel per query, titled by it, with its paired markers on each, and
+    overlay sets are narrowed too."""
+    nb = _notebook()
+    raw = pd.read_csv(DATA_CSV)
+    q = ['rpm < 2500', 'rpm >= 2500']
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar('phase', 'fuel_kgh', markers='eta_pct', subplot_queries=q,
+                     overlay_sets=3)
+    assert [a.text for a in fig.layout.annotations][:2] == q
+    assert nb.last_y == 'fuel_kgh'                     # the caller's y, not [y]*2
+    bars = [t for t in fig.data if t.type == 'bar']
+    for ax, query in (('x', q[0]), ('x2', q[1])):
+        sub = raw[raw.run_id == raw.run_id.unique()[0]].query(query)
+        want = sub.groupby('phase', sort=False).fuel_kgh.mean()
+        got = next(t for t in bars if t.xaxis == ax and t.legendgroup == 'group_0')
+        assert dict(zip(got.x, got.y)) == pytest.approx(want.to_dict())
+    marks = [t for t in fig.data if t.type == 'scatter' and 'eta_pct' in t.name]
+    assert {t.xaxis for t in marks} == {'x', 'x2'}
+    overlay = [t for t in fig.data if t.type == 'scatter'
+               and t.legendgroup == 'group_3']
+    assert {t.xaxis for t in overlay} == {'x', 'x2'}
+    assert 'idle' not in next(t for t in overlay if t.xaxis == 'x2').x
+    assert sum(t.showlegend for t in bars if t.legendgroup == 'group_0') == 1
+
+    with redirect_stdout(io.StringIO()):
+        nb.bar('phase', ['fuel_kgh', 'eta_pct'], subplot_queries=[None, 'rpm > 3000'])
+    with pytest.raises(ValueError, match='no_such_col'):
+        with redirect_stdout(io.StringIO()):
+            nb.bar('phase', 'fuel_kgh', subplot_queries=['no_such_col > 1', None])
+    with pytest.raises(ValueError, match='subplot_queries has 3 entries'):
+        with redirect_stdout(io.StringIO()):
+            nb.bar('phase', ['fuel_kgh', 'eta_pct'], subplot_queries=[None] * 3)
+
+
+def test_bar_subplot_queries_by_sets_and_dataset_x():
+    """by='sets' takes one query per bar set's panel (a lone set gets a panel
+    per query); by='dataset_x' groups the datasets by query on a two-level
+    category axis."""
+    nb = _notebook()
+    nb.select([0, 3])
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar('phase', 'fuel_kgh', by='sets',
+                     subplot_queries=['phase == "idle"', None])
+    titles = [a.text for a in fig.layout.annotations]
+    assert titles[:2] == [f'{nb.sets[0].title_format} · phase == "idle"',
+                          nb.sets[3].title_format]
+    assert list(next(t for t in fig.data if t.xaxis == 'x').x) == ['idle']
+    with pytest.raises(ValueError, match='one per bar set'):
+        with redirect_stdout(io.StringIO()):
+            nb.bar('phase', 'fuel_kgh', by='sets', subplot_queries=['rpm > 1'])
+
+    nb.select(0)
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar('phase', 'fuel_kgh', by='sets', subplot_queries=['rpm < 2500', 'rpm >= 2500'])
+    assert len({t.xaxis for t in fig.data}) == 2
+
+    nb.select('all')
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar(y=['fuel_kgh', 'egt_c'], by='dataset_x',
+                     subplot_queries=['phase == "climb"', None])
+    bar0 = next(t for t in fig.data if t.name == nb.sets[0].title_format)
+    assert list(bar0.x[0]) == ['phase == "climb"', 'all rows']
+    assert list(bar0.x[1]) == [nb.sets[0].title_format] * 2
+    raw = pd.read_csv(DATA_CSV)
+    run0 = raw[raw.run_id == raw.run_id.unique()[0]]
+    assert list(bar0.y) == pytest.approx([run0.query('phase == "climb"').fuel_kgh.mean(),
+                                          run0.fuel_kgh.mean()])
+
+
+def test_bar_subplot_queries_session():
+    """A saved session replays a bar's subplot_queries, keeping the columns
+    they name under a column whitelist."""
+    nb = _notebook()
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+        nb.bar('phase', 'fuel_kgh', subplot_queries=['rpm > 3000', None])
+        path = Path(tmp) / 'session.json'
+        nb.save_session(path, embed_data='all', parms=['phase', 'fuel_kgh'])
+
+        fresh = UnichartNotebook()
+        fresh.set_copy_buttons(False)
+        fresh.load_session(path)
+    assert 'rpm' in fresh.sets[0].columns
+    assert [list(t.y) for t in fresh.last_fig.data] == [list(t.y) for t in nb.last_fig.data]
 
 
 def test_warnings_still_point_at_the_callers_line():

@@ -14,6 +14,12 @@ First release on PyPI.
 - `unichart` command (also `python -m unichart`): open the explorer on a data or
   session file, or print `--info` / write `--html` without serving.
 - Sessions save to JSON or embed in PNGs, and restore with `load_session`.
+  `save_session` writes formatting only by default — each set's formatting
+  dictionary, title, query, select flag and order, plus the notebook's — and
+  `load_session` applies it to the sets already loaded, by index.
+  `save_session(data='link' | True | 'embed')` ties the data in (`embed_data=`
+  still works: `False` is `'link'`, `'all'` is `'embed'`). The board's save
+  button embeds the rows, and `save_png(embed_session=...)` keeps the data.
 - `plot_defaults()` and its siblings (`bar_defaults()`, `table_defaults()`,
   `save_png_defaults()`, ...) store default arguments for their method; a later
   call uses them for whatever it leaves out. `uc.plot_defaults` used to be the
@@ -51,6 +57,19 @@ First release on PyPI.
   stem to the bar it sits on (`linestyle` / `linewidth` style the stem),
   still in the set's own color.
   `by='dataset_x'` ignores them with a warning.
+- `bar(by='dataset_x')` bars carry their dataset's formatting, as the other
+  bar views do: each bar takes its set's `color` (hollow with `fill=False`),
+  `alpha`, `edge_color` / `edgewidth`, and `sig_figs` / `decimals` in the
+  hover. The variables are told apart by a fill pattern (the first plain), and
+  the legend lists the sets plus one patterned swatch per variable; clicking a
+  set hides all its bars. A variable's `var_format` `color` now tints only its
+  y-axis (it used to recolor the bars), and its `alpha` multiplies the set's.
+- `bar(..., subplot_queries=)` narrows each subplot's rows with a query of its
+  own before they are reduced, as `plot` does. In `by='vars'` there is one
+  entry per y panel, and a single `y` gets a panel per query, titled by it,
+  with its `markers` on each. In `by='sets'` there is one entry per bar set's
+  panel, or a panel per query for a lone set. In `by='dataset_x'` the datasets
+  are grouped along the x-axis by query. Overlay sets are narrowed too.
 - `delta(align_on=)` takes a list of keys, e.g.
   `align_on=['altitude', 'mach_number']` to compare across a flight envelope.
   Each study row is paired with the nearest base point in key space, with each
@@ -64,3 +83,9 @@ First release on PyPI.
   dict per key, and `x_ins` takes a DataFrame, a dict or a list of tuples when
   there are several keys. Rows with missing key values now come through with
   NaN deltas, where they used to raise.
+- `freeze_scales()` keeps the last plot's axis ranges as `scale()` limits, so
+  later plots showing the same parameters use them. Autoranged axes are read
+  back exactly through kaleido when it can render, else estimated from the
+  plotted values; `column=` and `overwrite=False` narrow what changes.
+  `get_scales()` returns the stored limits as a dict, and `scale()` now takes
+  such a dict to set (or, with `'reset'`, clear) several at once.
