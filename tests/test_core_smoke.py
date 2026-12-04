@@ -973,6 +973,25 @@ def test_right_legend_clears_anchored_second_axis():
         assert m.r >= axis_px + 150           # and the margin holds both
 
 
+def test_right_legend_clears_colorbars():
+    """A legend='right' goes beyond the colorbars in the right margin (a
+    contour's z, a numeric hue) instead of on top of them."""
+    def contour(nb):
+        nb.select(0)
+        nb.contour(x='rpm', y='torque_nm', z='eta_pct', legend='right', overlay_sets=1)
+    for call in (contour,
+                 lambda nb: nb.plot(x='time_s', y='rpm', hue='cht_c', legend='right')):
+        fig = _drawn(lambda nb, **k: call(nb))
+        bars = [tr.colorbar.x if tr.colorbar.x is not None else 1.02
+                for tr in fig.data if getattr(tr, 'showscale', None) is True]
+        bars += [ca.colorbar.x for k, ca in fig.layout.to_plotly_json().items()
+                 if k.startswith('coloraxis') for ca in [fig.layout[k]]]
+        m = fig.layout.margin
+        inner = fig.layout.width - (80 if m.l is None else m.l) - m.r
+        gap_px = (fig.layout.legend.x - max(bars)) * inner
+        assert gap_px >= 70, gap_px
+
+
 def test_pinned_plot_size_keeps_panels_when_top_band_freed():
     """With set_plot_size pinned, switching the title and legend off makes
     the figure shorter by the freed band; the panels keep their size."""

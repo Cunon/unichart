@@ -476,6 +476,17 @@ uc.freeze_scales()                                        # keep the last plot's
 uc.suptitle = 'Overview'; uc.footer = 'source: rig A'      # figure text
 ```
 
+To give the plot the room the title and legend take, switch them off, per
+call or for every plot:
+
+```python
+uc.plot(x='time', y='temp', suptitle=False, legend='off')  # no title, no legend
+uc.suptitle = False; uc.set_default_format(legend='off')   # the same for every plot
+```
+
+`suptitle=False` and `legend='off'` work on every plot method. With
+`set_plot_size` pinned, the figure gets shorter and the panels keep their size.
+
 Reference lines can carry a **label**, drawn on the line inside the plot area:
 
 ```python

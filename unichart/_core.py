@@ -807,6 +807,21 @@ def _subplot_title_px(fig):
 
 
 _LEGEND_PLACEMENTS = ('above', 'right', 'off')
+_COLORBAR_PX = 80   # a colorbar's width in the right margin: bar, ticks, title
+
+
+def _rightmost_colorbar_x(fig):
+    """Paper x of the right-most colorbar sitting in the right margin
+    (x >= 1), from a trace's ``showscale`` or a ``coloraxis``; None if none."""
+    xs = []
+    for tr in fig.data:
+        if getattr(tr, 'showscale', None) is True:
+            xs.append(tr.colorbar.x if tr.colorbar.x is not None else 1.02)
+    for key, ca in fig.layout.to_plotly_json().items():
+        if key.startswith('coloraxis') and ca.get('showscale', True) is not False:
+            xs.append((ca.get('colorbar') or {}).get('x', 1.02))
+    xs = [x for x in xs if x >= 1]
+    return max(xs) if xs else None
 
 
 def _check_legend(legend):
@@ -10693,14 +10708,25 @@ class UnichartNotebook:
             fig.update_layout(showlegend=False)
         elif legend == 'right':
             _top, _, _ = _top_space(self._suptitle(suptitle), figsize, False)
+            x, r = 1.02, self._keep_right_margin(fig, 160)
+            cb_x = _rightmost_colorbar_x(fig)
+            if cb_x is not None:
+                # Beyond the colorbars (contour z, a numeric hue), which sit
+                # at paper fractions of the plot width: solve that width with
+                # the margin it leaves, r = (cb_x - 1)·inner + colorbar + legend.
+                m = fig.layout.margin
+                width = fig.layout.width or (figsize[0] * 100 if figsize else 1200)
+                inner = (width - (80 if m.l is None else m.l) - _COLORBAR_PX - 160) / cb_x
+                beyond = (cb_x - 1) * inner + _COLORBAR_PX
+                x, r = 1 + (beyond + 10) / inner, max(r, beyond + 160)
             fig.update_layout(
                 showlegend=True,
                 # yref='paper' explicitly: update_layout merges, and an inherited
                 # container yref (from the above-legend default) parks this legend
                 # in the title band, where autoexpand takes it out of the plot area.
-                legend=dict(orientation='v', xanchor='left', x=1.02,
+                legend=dict(orientation='v', xanchor='left', x=x,
                             yanchor='top', y=1, yref='paper'),
-                margin=dict(r=self._keep_right_margin(fig, 160), t=_top),
+                margin=dict(r=r, t=_top),
             )
         else:  # 'above' (default)
             _legend, _top = _above_legend_layout(self._suptitle(suptitle), figsize)
@@ -13217,7 +13243,7 @@ class UnichartNotebook:
         """Width (px) the second y axis's labels take in the right margin
         when it is anchored there (``plot_ymult`` or ``by='dataset_x'`` with
         two variables), else None."""
-        ax = fig.layout.yaxis2 if 'yaxis2' in fig.to_plotly_json().get('layout', {}) else None
+        ax = fig.layout.yaxis2 if 'yaxis2' in fig.layout.to_plotly_json() else None
         if ax is None or ax.side != 'right' or not ax.overlaying or ax.anchor == 'free':
             return None
         return _yaxis_content_px(fig, 'yaxis2')
@@ -13236,8 +13262,9 @@ class UnichartNotebook:
         if not slots:
             # Just the anchored second axis: it needs no re-laying, but a
             # right-hand legend has to clear its labels.
-            px = self._anchored_right_axis_px(fig)
-            if px and self._legend_right_of_plot(fig):
+            px = (self._anchored_right_axis_px(fig)
+                  if self._legend_right_of_plot(fig) else None)
+            if px:
                 r = max(fig.layout.margin.r or 80, px + 160)
                 fig.update_layout(margin=dict(r=r))
                 m = fig.layout.margin
@@ -13296,8 +13323,9 @@ class UnichartNotebook:
                     fig.update_layout(legend=dict(x=1 + (last_px + 10) / inner_w))
             else:
                 inner_w = self._pinned_inner_size(fig)[0]
-                px = self._anchored_right_axis_px(fig)
-                if px and self._legend_right_of_plot(fig):
+                px = (self._anchored_right_axis_px(fig)
+                      if self._legend_right_of_plot(fig) else None)
+                if px:
                     fig.update_layout(legend=dict(x=1 + (px + 10) / inner_w))
             fig.update_layout(width=inner_w + mv(m.l, 80) + mv(m.r, 80))
         top = self._pin_top_space(fig)
@@ -14631,7 +14659,7 @@ class UnichartNotebook:
         overriding the variables' and the datasets' own (:meth:`marker_interval`).
         """
         if figsize is None: figsize = self.figsize
-        legend = self._apply_default('legend', legend, 'above')
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
         marker_interval = _check_marker_interval(marker_interval)
         self._clear_last_fig()

@@ -65,7 +65,8 @@ PLOT_METHODS = ['plot', 'plot_ymult', 'plot_marginal', 'bar', 'box', 'histogram'
 
 # Methods whose signature accepts a `legend=` argument (above/right/off). The
 # legend control is only shown — and only passed through — for these.
-_LEGEND_METHODS = {'plot', 'plot_ymult', 'plot_marginal', 'polar'}
+_LEGEND_METHODS = {'plot', 'plot_ymult', 'plot_marginal', 'bar', 'box', 'histogram',
+                  'contour', 'polar'}
 
 # Methods that take a `z=` column (mapped to color). The z dropdown is only
 # shown — and only passed through — for these.

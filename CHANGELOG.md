@@ -89,3 +89,12 @@ First release on PyPI.
   plotted values; `column=` and `overwrite=False` narrow what changes.
   `get_scales()` returns the stored limits as a dict, and `scale()` now takes
   such a dict to set (or, with `'reset'`, clear) several at once.
+- `suptitle=False` (or `uc.suptitle = False`) draws no suptitle, and
+  `legend='off'` now gives the legend's room back too: the top band shrinks to
+  a small pad, so the plot grows into it (or, with `set_plot_size` pinned, the
+  figure gets shorter). `bar`, `box`, `histogram` and `contour` take `legend=`
+  ('above', 'right' or 'off') like `plot`, and follow
+  `set_default_format(legend=)`. An unknown `legend` value now raises.
+- A `legend='right'` no longer covers the second y axis's labels in
+  `plot_ymult` (or `bar`/`box` with `by='dataset_x'`) with two variables, nor
+  a colorbar (a contour's `z`, a numeric `hue`): it goes beyond them.
