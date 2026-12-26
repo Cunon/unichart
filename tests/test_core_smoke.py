@@ -185,6 +185,93 @@ def test_scale_takes_a_dict():
         nb.scale('egt_c')
 
 
+def _suffixes(nb, call):
+    """The tick suffix of each axis ``call`` draws, by layout key."""
+    with redirect_stdout(io.StringIO()):
+        call(nb)
+    layout = nb.last_fig.layout
+    out = {k: layout[k].ticksuffix for k in layout.to_plotly_json()
+           if re.fullmatch(r'[xy]axis\d*', k)}
+    out.update({k: layout[k].radialaxis.ticksuffix for k in layout.to_plotly_json()
+                if k.startswith('polar')})
+    return out
+
+
+def test_unit_on_every_plot_method():
+    """unit() reaches the axes showing its parameter, and only those."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.unit({'eta_pct': '%', 'rpm': 'rpm', 'phase': '%'})
+    y_only = {
+        'plot': lambda n: n.plot(x='time_s', y='eta_pct'),
+        'plot sets': lambda n: n.plot(x='time_s', y='eta_pct', by='sets'),
+        'box': lambda n: n.box(x='run_id', y='eta_pct'),
+    }
+    for name, call in y_only.items():
+        got = _suffixes(nb, call)
+        assert got['yaxis'] == '%' and not got['xaxis'], (name, got)
+    got = _suffixes(nb, lambda n: n.plot_marginal(x='time_s', y='eta_pct'))
+    shown = {k for k, p in nb.last_fig._uc_axis_params.items() if p == 'eta_pct'}
+    assert shown and {k for k, v in got.items() if v} == shown, got
+    got = _suffixes(nb, lambda n: n.plot(x='time_s', y=['cht_c', 'eta_pct', 'rpm']))
+    assert (got['yaxis'], got['yaxis2'], got['yaxis3']) == (None, '%', ' rpm')
+    got = _suffixes(nb, lambda n: n.plot_ymult(x='time_s', y=['cht_c', 'eta_pct', 'rpm']))
+    assert (got['yaxis'], got['yaxis2'], got['yaxis3']) == (None, '%', ' rpm')
+    got = _suffixes(nb, lambda n: n.bar(y=['fuel_kgh', 'eta_pct'], by='dataset_x'))
+    assert (got['yaxis'], got['yaxis2']) == (None, '%')
+    for by in ('vars', 'sets'):
+        for method in ('bar', 'box'):
+            got = _suffixes(nb, lambda n: getattr(n, method)(x='phase', y='eta_pct', by=by))
+            assert set(got.values()) == {'%'}, (method, by, got)
+        got = _suffixes(nb, lambda n: n.histogram(x='eta_pct', by=by))
+        assert got['xaxis'] == '%' and not got['yaxis'], (by, got)
+        got = _suffixes(nb, lambda n: n.polar(x='time_s', y='eta_pct', by=by))
+        assert set(got.values()) == {'%'}, (by, got)
+        got = _suffixes(nb, lambda n: n.contour(x='rpm', y='torque_nm', z='eta_pct', by=by))
+        assert got['xaxis'] == ' rpm' and not got['yaxis'], (by, got)
+        assert '%' in [t.colorbar.ticksuffix for t in nb.last_fig.data
+                       if t.type == 'contour'], by
+
+
+def test_unit_on_shared_axes():
+    """An axis several parameters share needs them all to have the unit."""
+    nb = _notebook()
+    bar = lambda n: n.bar(x='phase', y=['eta_pct', 'fuel_kgh'], by='sets')
+    plot = lambda n: n.plot(x='time_s', y=['cht_c', 'eta_pct', 'fuel_kgh'], by='sets')
+    with redirect_stdout(io.StringIO()):
+        nb.unit('eta_pct', '%')
+    assert not any(_suffixes(nb, bar).values())
+    assert not any(_suffixes(nb, plot).values())
+    with redirect_stdout(io.StringIO()):
+        nb.unit('fuel_kgh', '%')
+    assert _suffixes(nb, bar)['yaxis'] == '%'
+    got = _suffixes(nb, plot)
+    assert (got['yaxis'], got['yaxis2']) == (None, '%'), got
+
+
+def test_unit_set_reset_and_session():
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()), tempfile.TemporaryDirectory() as tmp:
+        nb.unit(['eta_pct', 'cht_c'], '%')
+        path = Path(tmp) / 's.json'
+        nb.save_session(path)
+        other = _notebook()
+        other.load_session(path, replay=False)
+        assert other.axis_units == {'eta_pct': '%', 'cht_c': '%'}
+        nb.unit('cht_c', 'reset')
+        assert nb.axis_units == {'eta_pct': '%'}
+        for bad in (5, '', {'rpm': 'rpm', 'cht_c': 3}):
+            with pytest.raises(ValueError):
+                nb.unit(bad) if isinstance(bad, dict) else nb.unit('rpm', bad)
+        for args in (('rpm',), ({'rpm': 'rpm'}, '%')):
+            with pytest.raises(TypeError):
+                nb.unit(*args)
+        assert nb.axis_units == {'eta_pct': '%'}
+        nb.unit('all', 'reset')
+        other.reset_format('units')
+    assert nb.axis_units == {} and other.axis_units == {}
+
+
 def _redraw_carries(nb, call, frozen):
     """Redraw ``call`` and check every axis showing a frozen parameter now
     carries its frozen range (a marginal strip follows its main panel via
@@ -1406,7 +1493,7 @@ def test_every_defaulted_method_has_a_sister():
     out = io.StringIO()
     with redirect_stdout(out):
         nb.help('plot_defaults')
-    assert "plot_defaults(x=None, y=None, by='vars', " in out.getvalue()
+    assert "plot_defaults(x=None, y=None, *, by='vars', " in out.getvalue()
     assert 'reset=False' in out.getvalue()
 
     out = io.StringIO()
@@ -1769,6 +1856,8 @@ def test_bar_dataset_x_carries_set_formatting():
         assert len(traces) == 2 and {t.legendgroup for t in traces} == {f'group_{ds.index}'}
         assert sum(bool(t.showlegend) for t in traces) == 1
         plain, hatched = traces
+        assert plain.showlegend                # the entry is in the set's own color
+        assert 'crimson' in (hatched.marker.color, hatched.marker.line.color)
         assert not plain.marker.pattern.shape and hatched.marker.pattern.shape == '/'
         if ds.fill:
             assert plain.marker.color == ds.color
@@ -1778,13 +1867,75 @@ def test_bar_dataset_x_carries_set_formatting():
     assert '.3g' in by_set[nb.sets[3].title_format][0].hovertemplate
     swatches = [t for t in fig.data if t.name in ('fuel_kgh', 'egt_c')]
     assert [t.showlegend for t in swatches] == [None, None]   # default: listed
-    # A var_format color tints its axis, not the bars.
+    # A var_format color replaces the sets' on its bars, swatch and axis.
+    assert swatches[1].marker.color == 'crimson'
     assert fig.layout.yaxis2.tickfont.color == 'crimson'
     assert fig.layout.yaxis.tickfont.color is None
 
     with redirect_stdout(io.StringIO()):
         fig = nb.bar(y='fuel_kgh', by='dataset_x')
     assert all(t.name != 'fuel_kgh' for t in fig.data)        # no swatch for one y
+
+
+def test_bar_dataset_x_set_entry_skips_colored_variables():
+    """A set's legend entry shows its own color even when the first variable
+    has a var_format color; with every variable colored, it uses the first."""
+    nb = _notebook()
+    nb.var_format('fuel_kgh', color='crimson')
+    call = lambda n: n.bar(y=['fuel_kgh', 'egt_c'], by='dataset_x')
+    def entries():
+        with redirect_stdout(io.StringIO()):
+            fig = call(nb)
+        return [t.marker.color for t in fig.data if t.showlegend and t.name[0].isdigit()]
+    assert entries() == [d.color for d in nb.sets]
+    nb.var_format('egt_c', color='navy')
+    assert entries() == ['crimson'] * len(nb.sets)
+
+
+def test_bar_dataset_x_overlays_sit_on_top():
+    """An overlay column paired with any but the last variable goes on a
+    hidden top axis that follows its variable's, limits included."""
+    nb = _notebook()
+    call = lambda n: n.bar(y=['cht_c', 'eta_pct'], markers=['egt_c', 'eta_pct'], by='dataset_x')
+    with redirect_stdout(io.StringIO()):
+        fig = call(nb)
+        first, last = [t for t in fig.data if t.type == 'scatter']
+        assert (first.yaxis, last.yaxis) == ('y3', 'y2')
+        top = fig.layout.yaxis3
+        assert (top.overlaying, top.matches, top.visible, top.range) == ('y', 'y', False, None)
+        frozen = nb.freeze_scales(exact=False)
+        assert set(frozen) == {'cht_c', 'eta_pct'}
+        assert frozen['cht_c'][1] >= max(first.y)      # the overlay stays in frame
+        nb.scale('cht_c', (0, 700))
+        fig = call(nb)
+        assert fig.layout.yaxis.range == fig.layout.yaxis3.range == (0, 700)
+        fig = nb.bar(y='cht_c', markers='egt_c', by='dataset_x')
+    assert 'yaxis2' not in fig.layout.to_plotly_json()
+
+
+def test_bar_by_vars_honors_fill_and_changed_edges():
+    nb = _notebook()
+    nb.sets[1].fill = False
+    nb.sets[2].edgewidth = 3
+    nb.sets[3].edge_color = 'navy'
+    with redirect_stdout(io.StringIO()):
+        fig = nb.bar('phase', 'eta_pct')
+        plain, hollow, wide, navy = [t.marker for t in fig.data]
+        assert plain.color == nb.sets[0].color and plain.line.width is None
+        assert hollow.color == 'rgba(0,0,0,0)' and hollow.line.color == nb.sets[1].color
+        assert wide.line.width == 3 and navy.line.color == 'navy'
+        fig = nb.bar('phase', 'eta_pct', color='teal')
+    assert fig.data[1].marker.line.color == 'teal'
+
+
+def test_dataset_x_honors_x_label():
+    nb = _notebook()
+    for method in ('bar', 'box'):
+        for label, want in ((None, 'Dataset'), ('Engine run', 'Engine run')):
+            nb.x_label = label
+            with redirect_stdout(io.StringIO()):
+                fig = getattr(nb, method)(y=['cht_c', 'eta_pct'], by='dataset_x')
+            assert fig.layout.xaxis.title.text == want, method
 
 
 def test_bar_subplot_queries_by_vars():
@@ -1874,6 +2025,152 @@ def test_bar_subplot_queries_session():
     assert [list(t.y) for t in fresh.last_fig.data] == [list(t.y) for t in nb.last_fig.data]
 
 
+LOW_HIGH = ['rpm < 2500', 'rpm >= 2500']
+QUERY_CALLS = {
+    'box': dict(x='phase', y='eta_pct'),
+    'histogram': dict(x='eta_pct'),
+    'contour': dict(x='rpm', y='torque_nm', z='eta_pct'),
+    'polar': dict(x='time_s', y='eta_pct'),
+    'polar z': dict(x='time_s', y='rpm', z='eta_pct', interp_res=20),
+    'plot_marginal': dict(x='time_s', y='eta_pct'),
+}
+
+
+def _query_draw(nb, name, **kw):
+    out = io.StringIO()
+    with redirect_stdout(out):
+        fig = getattr(nb, name.split()[0])(**{**QUERY_CALLS[name], **kw})
+    return fig, out.getvalue()
+
+
+def _panel_of(tr):
+    return getattr(tr, 'subplot', None) or tr.xaxis or 'x'
+
+
+def test_subplot_queries_every_method_splits_one_variable():
+    """One variable gets a panel per query, titled by it, with only its rows;
+    a lone set does in by='sets'."""
+    raw = pd.read_csv(DATA_CSV)
+    run0 = raw[raw.run_id == raw.run_id.unique()[0]]
+    for name in QUERY_CALLS:
+        for by in ('vars', 'sets'):
+            nb = _notebook()
+            nb.select(0)
+            fig, _ = _query_draw(nb, name, by=by, subplot_queries=LOW_HIGH)
+            titles = [a.text for a in fig.layout.annotations]
+            assert len(titles) == 2 and all(q in t for q, t in zip(LOW_HIGH, titles)), (name, by)
+            assert nb.last_y in ('eta_pct', 'torque_nm', 'rpm', None), name
+            if name in ('contour', 'polar z'):
+                assert len({_panel_of(t) for t in fig.data}) == 2, (name, by)
+                continue
+            data = {'box': 'y', 'histogram': 'x', 'polar': 'r', 'plot_marginal': 'y'}[name]
+            kind = {'box': 'box', 'histogram': 'histogram', 'polar': 'scatterpolar',
+                    'plot_marginal': 'scatter'}[name]
+            got = [sorted(getattr(t, data)) for t in fig.data if t.type == kind]
+            assert got == [sorted(run0.query(q).eta_pct.dropna()) for q in LOW_HIGH], (name, by)
+            assert sum(t.showlegend is not False for t in fig.data) == 1, (name, by)
+
+
+def test_subplot_queries_title_distinct_variables_in_plot_and_bar():
+    """Different y columns get titles too when queried, and none otherwise."""
+    nb = _notebook()
+    for method, x in (('plot', 'time_s'), ('bar', 'phase')):
+        for queries, want in ((LOW_HIGH, LOW_HIGH), ([None, 'rpm > 3000'], ['eta_pct', 'rpm > 3000']),
+                              ([None, None], []), (None, [])):
+            for given in (None, ['A', 'B']):
+                with redirect_stdout(io.StringIO()):
+                    fig = getattr(nb, method)(x, ['eta_pct', 'cht_c'], subplot_queries=queries,
+                                              subplot_titles=given)
+                assert [a.text for a in fig.layout.annotations] == (given or want), (method, queries)
+
+
+def test_subplot_queries_every_method_checks_its_input():
+    for name in QUERY_CALLS:
+        nb = _notebook()
+        with pytest.raises(ValueError, match='no_such_col'):
+            _query_draw(nb, name, subplot_queries=['no_such_col > 1', None])
+        with pytest.raises(ValueError, match='one per selected set'):
+            _query_draw(nb, name, by='sets', subplot_queries=LOW_HIGH)
+        kept, _ = _query_draw(nb, name)
+        with pytest.raises(TypeError):
+            _query_draw(nb, name, subplot_queries='rpm > 1')
+        assert nb.last_fig is kept, name
+        # One per set, and a query that matches nothing leaves its panel empty.
+        fig, _ = _query_draw(nb, name, by='sets', subplot_queries=[None, 'rpm < 0', None, None])
+        assert len({_panel_of(t) for t in fig.data}) % 3 == 0, name
+    nb = _notebook()
+    for name, two in (('box', {'y': ['eta_pct', 'cht_c']}), ('histogram', {'x': ['eta_pct', 'cht_c']}),
+                      ('contour', {'z': ['eta_pct', 'cht_c']}), ('polar', {'y': ['eta_pct', 'cht_c']}),
+                      ('polar z', {'z': ['eta_pct', 'cht_c']}),
+                      ('plot_marginal', {'y': ['eta_pct', 'cht_c']})):
+        with pytest.raises(ValueError, match='subplot_queries has 3 entries for 2'):
+            _query_draw(nb, name, subplot_queries=[None] * 3, **two)
+        fig, _ = _query_draw(nb, name, subplot_queries=[None, 'rpm > 3000'], **two)
+        assert 'rpm > 3000' in fig.layout.annotations[1].text, name
+
+
+def test_subplot_queries_panels_compare():
+    """Histogram panels share bins; contour panels share a color range, which
+    scale() still sets."""
+    nb = _notebook()
+    fig, _ = _query_draw(nb, 'histogram', subplot_queries=LOW_HIGH)
+    assert {t.bingroup for t in fig.data} == {'x_eta_pct'}
+    fig, _ = _query_draw(nb, 'histogram')
+    assert {t.bingroup for t in fig.data} == {None}
+    fig, _ = _query_draw(nb, 'plot_marginal', subplot_queries=LOW_HIGH)
+    assert {t.bingroup for t in fig.data if t.type == 'histogram'} == {'x_time_s', 'y_eta_pct'}
+    nb.select(0)
+    fig, _ = _query_draw(nb, 'contour', subplot_queries=LOW_HIGH)
+    ranges = {(t.zmin, t.zmax) for t in fig.data}
+    assert len(ranges) == 1 and None not in ranges.pop()
+    with redirect_stdout(io.StringIO()):
+        nb.scale('eta_pct', (0, 50))
+    fig, _ = _query_draw(nb, 'contour', subplot_queries=LOW_HIGH)
+    assert {(t.zmin, t.zmax) for t in fig.data} == {(0, 50)}
+
+
+def test_subplot_queries_contour_overlays():
+    """An overlay set is narrowed like the field, but one without the query's
+    column is drawn whole on every panel."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.load_df(pd.DataFrame({'rpm': [1000, 3000], 'torque_nm': [50, 300],
+                                 'time_s': [0, 90]}), title='edge')
+        nb.select(0)
+    for name in ('contour', 'polar z'):
+        fig, _ = _query_draw(nb, name, overlay_sets=[1, 4],
+                             subplot_queries=['phase == "idle"', 'phase != "idle"'])
+        over = {i: [t for t in fig.data if t.legendgroup == f'overlay_{i}'] for i in (1, 4)}
+        size = lambda t: len(t.x if t.type.startswith('scattergl') or t.type == 'scatter' else t.r)
+        assert [size(t) for t in over[4]] == [2, 2], name
+        assert sum(size(t) for t in over[1]) == len(nb.sets[1].df), name
+        for traces in over.values():
+            assert [t.showlegend for t in traces] == [True, False], name
+
+
+def test_subplot_queries_box_dataset_x_marginal_handoff_and_session():
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        fig = nb.box(y=['eta_pct', 'cht_c'], by='dataset_x', subplot_queries=[None, 'rpm > 3000'])
+    assert set(fig.data[0].x[0]) == {'all rows', 'rpm > 3000'}
+    assert len(fig.data[0].x[0]) == len(fig.data[0].x[1]) == len(fig.data[0].y)
+    with warnings.catch_warnings(), redirect_stdout(io.StringIO()):
+        warnings.simplefilter('error')
+        fig = nb.plot('time_s', 'eta_pct', by='marginal', subplot_queries=LOW_HIGH)
+    assert [a.text for a in fig.layout.annotations] == LOW_HIGH
+    for name, call in QUERY_CALLS.items():
+        nb = _notebook()
+        with tempfile.TemporaryDirectory() as tmp:
+            _query_draw(nb, name, subplot_queries=['phase == "climb"', None])
+            path = Path(tmp) / 's.json'
+            with redirect_stdout(io.StringIO()):
+                nb.save_session(path, embed_data='all', parms=['time_s'])
+                fresh = UnichartNotebook()
+                fresh.set_copy_buttons(False)
+                fresh.load_session(path)
+        assert len(fresh.last_fig.data) == len(nb.last_fig.data), name
+
+
 def test_warnings_still_point_at_the_callers_line():
     """The defaults wrapper adds a frame, which the warnings aimed at the
     user's line step past. A DeprecationWarning only shows by default when it
@@ -1951,6 +2248,309 @@ def test_dashboard_to_html():
     assert page.count('Plotly.newPlot') >= len(BOARD_PANELS) - 1  # table may be HTML
     # A panel whose call went wrong quietly is a newPlot with no traces.
     assert not re.search(r'Plotly\.newPlot\(\s*"[^"]*",\s*\[\]', page)
+
+
+# ---------------------------------------------------------------------------
+# The plot methods answer the same input the same way
+# ---------------------------------------------------------------------------
+
+SAME_ARGS = {
+    'plot': dict(x='time_s', y='rpm'),
+    'plot_ymult': dict(x='time_s', y='rpm'),
+    'plot_marginal': dict(x='time_s', y='rpm'),
+    'bar': dict(x='phase', y='fuel_kgh'),
+    'box': dict(x='phase', y='eta_pct'),
+    'histogram': dict(x='cht_c'),
+    'contour': dict(x='rpm', y='torque_nm', z='eta_pct'),
+    'polar': dict(x='time_s', y='rpm'),
+}
+LAYOUTS = [(m, by) for m in SAME_ARGS for by in ('vars', 'sets') if m != 'plot_ymult']
+LAYOUTS += [('plot_ymult', None), ('plot', 'ymult'), ('plot', 'marginal'),
+            ('bar', 'dataset_x'), ('box', 'dataset_x')]
+
+
+def _ask(nb, method, by=None, **kwargs):
+    """``(figure, printed text, warnings)`` of one plot call."""
+    args = {**SAME_ARGS[method], **({'by': by} if by else {}), **kwargs}
+    if by == 'dataset_x':
+        args.pop('x')
+    out = io.StringIO()
+    with warnings.catch_warnings(record=True) as caught, redirect_stdout(out):
+        warnings.simplefilter('always')
+        fig = getattr(nb, method)(**args)
+    return fig, out.getvalue(), caught
+
+
+def _two_sets(*frames):
+    with redirect_stdout(io.StringIO()):
+        nb = UnichartNotebook()
+        nb.set_copy_buttons(False)
+        for i, frame in enumerate(frames):
+            nb.load_df(pd.DataFrame(frame), title=f'S{i}')
+    return nb
+
+
+def test_plot_signatures_agree():
+    """Only the columns are positional, and what the methods share comes in one
+    order: by first, the layout arguments last."""
+    tail = ['subplot_titles', 'suptitle', 'footer', 'figsize', 'ncols', 'nrows',
+            'hspace', 'vspace', 'legend', 'suppress_legends']
+    for method in SAME_ARGS:
+        for name in (method, f'{method}_defaults'):
+            params = inspect.signature(getattr(UnichartNotebook, name)).parameters
+            positional = [p.name for p in params.values()
+                          if p.kind is p.POSITIONAL_OR_KEYWORD]
+            assert positional == ['self', 'x', 'y'] + ['z'] * ('z' in params), name
+            keywords = [p.name for p in params.values() if p.kind is p.KEYWORD_ONLY
+                        and p.name not in ('opacity', 'reset')]
+            assert 'by' not in keywords or keywords[0] == 'by', name
+            shared = [k for k in tail if k in keywords]
+            assert keywords[-len(shared):] == shared, name
+        with pytest.raises(TypeError, match='positional'):
+            getattr(_notebook(), method)('time_s', 'rpm', 'cht_c', 'sets')
+
+
+def test_bad_by_and_legend_raise_before_the_last_figure_is_cleared():
+    nb = _notebook()
+    kept, _, _ = _ask(nb, 'plot')
+    for method in SAME_ARGS:
+        for bad in ({'by': 'bogus'}, {'legend': 'bogus'}):
+            if method == 'plot_ymult' and 'by' in bad:
+                continue
+            with pytest.raises(ValueError, match='must be'):
+                _ask(nb, method, **bad)
+            assert nb.last_fig is kept and kept.data, (method, bad)
+
+
+def test_nothing_to_draw_says_so_and_returns_none():
+    nothing = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nothing.omit('all')
+    for method, by in LAYOUTS:
+        fig, out, _ = _ask(nothing, method, by)
+        assert fig is None and 'No datasets selected.' in out, (method, by)
+        blank = dict.fromkeys(SAME_ARGS[method])
+        fig, out, _ = _ask(_notebook(), method, by, **blank)
+        assert fig is None and 'none given' in out, (method, by)
+
+
+def test_missing_column_raises_everywhere_or_warns_at_the_caller():
+    for method, by in LAYOUTS:
+        for name in SAME_ARGS[method]:
+            if name == 'x' and by == 'dataset_x':
+                continue
+            with pytest.raises(ValueError, match="'nope' not found"):
+                _ask(_notebook(), method, by, **{name: 'nope'})
+        nb = _notebook()
+        with redirect_stdout(io.StringIO()):
+            nb.load_df(pd.DataFrame({'other': [1, 2]}), title='other')
+        fig, _, caught = _ask(nb, method, by)
+        ours = [w for w in caught if 'is missing from' in str(w.message)]
+        assert fig.data and ours, (method, by)
+        assert all(w.filename == __file__ for w in ours), (method, by)
+
+
+def test_plot_x_still_matches_whatever_its_case():
+    for by in ('vars', 'sets'):
+        fig, _, caught = _ask(_notebook(), 'plot', by, x='TIME_S')
+        assert fig.data and not caught
+
+
+def test_single_column_arguments():
+    """A one-item list is the column; a longer one says what is wrong."""
+    for method, by, name in (('plot', 'sets', 'x'), ('plot_ymult', None, 'x'),
+                             ('plot_marginal', 'sets', 'x'), ('plot_marginal', 'sets', 'y'),
+                             ('bar', 'vars', 'x'), ('box', 'sets', 'x'),
+                             ('contour', 'vars', 'x'), ('contour', 'sets', 'y'),
+                             ('histogram', 'vars', 'y'), ('polar', 'sets', 'x')):
+        col = SAME_ARGS[method].get(name, 'rpm')
+        fig, _, _ = _ask(_notebook(), method, by, **{name: [col]})
+        assert fig.data, (method, by)
+        with pytest.raises(ValueError, match=f'single {name} column'):
+            _ask(_notebook(), method, by, **{name: [col, 'torque_nm']})
+
+
+def test_plot_layouts_take_or_refuse_keywords_aloud():
+    nb = _notebook()
+    for by in ('ymult', 'marginal', 'vars', 'sets'):
+        fig, _, _ = _ask(nb, 'plot', by, footer='FOOT')
+        assert 'FOOT' in [a.text for a in fig.layout.annotations], by
+        with pytest.raises(TypeError, match="unexpected keyword argument 'bogus'"):
+            _ask(nb, 'plot', by, bogus=1)
+    for by, ignored in (('sets', {'color': 'red'}), ('sets', {'subplot_titles': ['a']}),
+                        ('ymult', {'ncols': 2}), ('vars', {'nbins': 5}),
+                        ('marginal', {'style_by': 'color'})):
+        _, _, caught = _ask(nb, 'plot', by, **ignored)
+        assert [w for w in caught if f'ignores {next(iter(ignored))}' in str(w.message)
+                and w.filename == __file__], (by, ignored)
+    fig, _, caught = _ask(nb, 'plot', 'ymult', y=['rpm', 'cht_c'], legend_group_by='vars')
+    assert fig.data and not caught
+
+
+def test_axis_labels_and_subplot_titles_reach_every_method():
+    for method, by in LAYOUTS:
+        if by == 'dataset_x' or method == 'polar':
+            continue
+        nb = _notebook()
+        nb.x_label, nb.y_label = 'XL', 'YL'
+        fig, _, _ = _ask(nb, method, by)
+        assert 'XL' in [a.title.text for a in fig.select_xaxes()], (method, by)
+        if 'ymult' not in (method + str(by)):     # its y axes name their variables
+            assert 'YL' in [a.title.text for a in fig.select_yaxes()], (method, by)
+    for method in SAME_ARGS:
+        if method == 'plot_ymult':
+            continue
+        fig, _, _ = _ask(_notebook(), method, subplot_titles=['TT'])
+        assert 'TT' in [a.text for a in fig.layout.annotations], method
+        fig, _, caught = _ask(_notebook(), method, 'sets', subplot_titles=['TT'])
+        assert 'TT' not in [a.text for a in fig.layout.annotations], method
+        assert any('ignores subplot_titles' in str(w.message) for w in caught), method
+
+
+def test_by_sets_colors_and_legends_follow_the_variables():
+    """var_format colors the variables, and each keeps its legend entry when
+    the first set lacks its column."""
+    for method in ('plot', 'bar', 'box', 'histogram', 'polar'):
+        nb = _notebook()
+        var = SAME_ARGS[method]['x' if method == 'histogram' else 'y']
+        with redirect_stdout(io.StringIO()):
+            nb.var_format(var, color='lime')
+        fig, _, _ = _ask(nb, method, 'sets')
+        assert {t.marker.color for t in fig.data} == {'lime'}, method
+    grid = {'a': [0, 0, 1, 1, 2, 2], 'b': [0, 1, 0, 1, 0, 1]}
+    full = {**grid, 'v': [1, 2, 3, 4, 5, 7]}
+    for method, args in (('plot', dict(x='a', y='v')), ('box', dict(x='a', y='v')),
+                         ('histogram', dict(x='v')), ('bar', dict(x='a', y='v')),
+                         ('contour', dict(x='a', y='b', z='v')),
+                         ('polar', dict(x='a', y='v'))):
+        fig, _, _ = _ask(_two_sets(grid, full, full), method, 'sets', **args)
+        assert [t.showlegend for t in fig.data] == [True, False], method
+
+
+def test_bar_by_sets_honors_spacing():
+    gaps = []
+    for hspace in (40, 160):
+        fig, _, _ = _ask(_notebook(), 'bar', 'sets', ncols=2, hspace=hspace)
+        gaps.append(fig.layout.xaxis2.domain[0] - fig.layout.xaxis.domain[1])
+    assert gaps[1] > gaps[0] * 3
+
+
+def test_histogram_axis_names_its_histfunc():
+    for histfunc, title in (('sum', 'Sum of rpm'), ('avg', 'Average of rpm')):
+        fig, _, _ = _ask(_notebook(), 'histogram', y='rpm', histfunc=histfunc)
+        assert fig.layout.yaxis.title.text == title
+
+
+def test_board_plot_type_switch_drops_the_other_methods_options():
+    nb = _notebook()
+    ids = [d.index for d in nb.sets]
+    with redirect_stdout(io.StringIO()):
+        for method in SAME_ARGS:
+            args = {'y': None, **SAME_ARGS[method]}
+            for extra in ({'by': 'dataset_x'}, {'by': 'ymult'},
+                          {'nbins': 5, 'points': 'all', 'agg': 'sum'}):
+                fig = render_panel(nb, method, args['x'], args['y'], ids, extra=extra,
+                                   z=args.get('z'))
+                assert fig.data, (method, extra)
+        # A typo still shows.
+        for extra in ({'by': 'bogus'}, {'bogus': 1}):
+            assert not render_panel(nb, 'plot', 'time_s', 'rpm', ids, extra=extra).data
+
+
+# ---------------------------------------------------------------------------
+# add_equations
+# ---------------------------------------------------------------------------
+
+def _eq_nb():
+    nb = UnichartNotebook()
+    nb.load_df(pd.DataFrame({'A': [1., 2., 3.], 'B': [2., 2., 2.]}), title='one')
+    nb.load_df(pd.DataFrame({'A': [10., 20.], 'C': [1., 1.]}), title='two')
+    return nb
+
+
+def test_add_equations_per_set_and_any_order():
+    nb = _eq_nb()
+    nb.query(0, 'A > 1')
+    nb.add_equations({'PCT': lambda d: d['DBL'] / d['DBL'].max(),
+                      'DBL': lambda d: d.A * 2,
+                      'HIGH': lambda d: d['A'] > 2,
+                      'NAME': lambda d: 'x',
+                      'ARR': lambda d: np.arange(len(d))})
+    nb.query(0, None)
+    assert nb.sets[0]['PCT'].tolist() == pytest.approx([1 / 3, 2 / 3, 1])
+    assert nb.sets[1]['PCT'].tolist() == [.5, 1]
+    assert nb.df['HIGH'].dtype == bool
+    assert nb.sets[1]['NAME'].tolist() == ['x', 'x']
+    assert nb.sets[1]['ARR'].tolist() == [0, 1]
+
+
+def test_add_equations_specific_sets():
+    nb = _eq_nb()
+    nb.add_equations({'D': lambda d: d['A'] * d['B']}, 0)
+    assert 'D' in nb.sets[0].columns and 'D' not in nb.sets[1].columns
+    # Another set's values survive a write to the same column.
+    nb.add_equations({'D': lambda d: 'txt'}, [1])
+    assert nb.sets[0]['D'].tolist() == [2, 4, 6]
+    assert nb.sets[1]['D'].tolist() == ['txt', 'txt']
+
+
+def test_add_equations_overwrite_uses_new_values():
+    nb = _eq_nb()
+    nb.add_equations({'N': lambda d: d['A'] + 1, 'A': lambda d: d['A'] * 10}, 0)
+    assert nb.sets[0]['A'].tolist() == [10, 20, 30]
+    assert nb.sets[0]['N'].tolist() == [11, 21, 31]
+    assert nb.sets[1]['A'].tolist() == [10, 20]
+
+
+def test_add_equations_errors_write_nothing():
+    nb = _eq_nb()
+    before = nb.df.copy()
+    # B is only in set 0: set 1 fails, and set 0 must not be left half done.
+    for eqs in ({'OK': lambda d: d['A'], 'D': lambda d: d['B']},
+                {'X': lambda d: d['Y'], 'Y': lambda d: d['X']},
+                {'X': lambda d: [1]},
+                {'X': lambda d: d[['A']]}):
+        with pytest.raises(ValueError, match='add_equations failed'):
+            nb.add_equations(eqs, default=True)
+    pd.testing.assert_frame_equal(nb.df, before)
+    assert nb.default_equations == {}
+    with pytest.raises(TypeError):
+        nb.add_equations({'X': 3})
+    with pytest.raises(TypeError):
+        nb.add_equations([lambda d: d])
+    with pytest.raises(ValueError):
+        nb.add_equations({}, default='later')
+
+
+def test_add_equations_default_for_future_loads():
+    tmp_path = Path(tempfile.mkdtemp())
+    nb = _eq_nb()
+    nb.add_equations({'D': lambda d: d['A'] * 2}, 0, default=True)
+    nb.add_equations({'E': lambda d: d['D'] + d['B']}, default='only')
+    assert 'D' not in nb.sets[1].columns and 'E' not in nb.sets[0].columns
+
+    csv = tmp_path / 'run.csv'
+    pd.DataFrame({'A': [1, 2], 'B': [5, 5]}).to_csv(csv, index=False)
+    nb.load(str(csv))
+    assert nb.sets[2]['E'].tolist() == [7, 9]
+
+    # A missing input costs that equation, not the load.
+    out = io.StringIO()
+    with redirect_stdout(out):
+        nb.load_df(pd.DataFrame({'A': [4.]}), title='no B')
+    assert "'E' skipped for set 3" in out.getvalue()
+    assert nb.sets[3]['D'].tolist() == [8] and 'E' not in nb.sets[3].columns
+
+    # The file alone can't reproduce the set, so a session embeds it.
+    nb.save_session(tmp_path / 's.json', data=True)
+    back = UnichartNotebook.from_session(tmp_path / 's.json')
+    assert back.sets[2]['E'].tolist() == [7, 9]
+
+    nb.clear_default_equations('E')
+    assert list(nb.default_equations) == ['D']
+    nb.clear_default_equations()
+    nb.load(str(csv))
+    assert 'D' not in nb.sets[4].columns
 
 
 # ---------------------------------------------------------------------------

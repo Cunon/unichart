@@ -49,8 +49,10 @@ def _display_renders():
     return True
 import re
 import inspect
+from collections.abc import Mapping
 from scipy.interpolate import griddata, RegularGridInterpolator
 import functools
+import itertools
 import contextlib
 import contextvars
 import gc
@@ -691,10 +693,10 @@ def _yaxis_content_px(fig, key):
     elif ax.range is not None and ax.type != 'log':
         chars = _tick_label_chars(float(ax.range[0]), float(ax.range[1]))
     else:
-        ref = 'y' + key[5:]
+        refs = _axis_followers(fig, 'y' + key[5:])
         vals, has_bar = [], False
         for tr in fig.data:
-            if (getattr(tr, 'yaxis', None) or 'y') != ref:
+            if (getattr(tr, 'yaxis', None) or 'y') not in refs:
                 continue
             y = getattr(tr, 'y', None)
             if y is None:
@@ -715,6 +717,9 @@ def _yaxis_content_px(fig, key):
             else:
                 pad = (hi - lo) * 0.05
                 chars = _tick_label_chars(lo - pad, hi + pad)
+
+    if ax.showticklabels is not False:
+        chars += len(ax.ticksuffix or '')
 
     width = (ticklen if ticks == 'outside' else 0) + 3 + chars * tick_px * _YAXIS_CHAR_EM
     if ax.title.text:
@@ -1054,6 +1059,18 @@ def _subplot_refs(row, col, ncols):
 # axis) are left out. Polar and table figures carry no map.
 _AXIS_PARAMS_ATTR = '_uc_axis_params'
 
+# What the map above can't say but unit() needs: every parameter on an axis
+# several of them share, a by='sets' category axis, and a polar subplot's
+# radius, as {layout key: [parameters]}. Kept apart so freeze_scales never
+# reads one parameter's range off a shared axis.
+_AXIS_SHARED_ATTR = '_uc_axis_shared'
+
+
+def _unit_suffix(unit):
+    """``unit`` as it follows a tick number: ``50%``, but ``50 rpm``. A unit
+    that starts with a space, or a lone degree sign, is used as it is."""
+    return unit if unit[0] in ' %' or unit == '°' else f' {unit}'
+
 
 def _ref_axis_key(ref):
     """An axis reference as its layout key: ``'x'`` -> ``'xaxis'``,
@@ -1079,6 +1096,15 @@ def _tidy_range(lo, hi):
     return (round(lo, digits), round(hi, digits))
 
 
+def _axis_followers(fig, ref):
+    """``ref`` ('x', 'y2', ...) and the invisible overlaying axes that match
+    it (``unibar_datasets_as_x`` puts overlay glyphs on one)."""
+    keys = _layout_axis_keys(fig, ref[0])
+    return {ref} | {k[0] + k[5:] for k in keys
+                    if fig.layout[k].matches == ref and fig.layout[k].overlaying
+                    and fig.layout[k].visible is False}
+
+
 def _axis_extent_from_traces(fig, key):
     """Approximate the range Plotly autoranges ``fig``'s ``key`` axis to:
     the extent of the values its traces put on that axis, padded 5% a side
@@ -1087,13 +1113,14 @@ def _axis_extent_from_traces(fig, key):
     aren't padded. Returns None when the axis holds no numeric values
     (categories, dates, or nothing drawn)."""
     letter, ref = key[0], key[0] + key[5:]
+    refs = _axis_followers(fig, ref)
     vals, has_bar, padded = [], False, False
     for tr in fig.data:
         try:
             on = getattr(tr, f'{letter}axis') or letter
         except AttributeError:      # polar, table: no Cartesian axes
             continue
-        if on != ref or tr.visible is False:
+        if on not in refs or tr.visible is False:
             continue
         data = getattr(tr, letter, None)
         if data is None:
@@ -1870,6 +1897,21 @@ def _overlay_set_glyph_kw(ds, var_fmt, edge_default, x_vals, values, bar_values=
             if style == 'whisker' and bar_values is not None
             and dash and dash != 'solid' else None)
     return kw, stem
+
+
+def _bar_marker(ds, color, edge_default, edges=True):
+    """``marker`` kwargs of a dataset's bars drawn in ``color``: hollow and
+    outlined in it with ``fill=False``, else outlined in the set's edge style.
+    ``edges=False`` leaves a filled bar bare unless the set's ``edgewidth`` or
+    ``edge_color`` was changed from the built-in."""
+    if not ds.fill:
+        return dict(color='rgba(0,0,0,0)',
+                    line=dict(color=color, width=_hollow_edgewidth(ds.edgewidth)))
+    if not (edges or ds.edgewidth != _DATASET_FORMAT_DEFAULTS['edgewidth']
+            or ds.edge_color not in (None, _DATASET_FORMAT_DEFAULTS['edge_color'])):
+        return dict(color=color)
+    return dict(color=color, line=dict(color=ds.edge_color or edge_default,
+                                       width=ds.edgewidth))
 
 
 def _bar_values_at(bar_df, x, col, x_vals):
@@ -3495,8 +3537,13 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
                         darkmode=False, x_lim=None, y_lim=None,
                         axis_limits=None, return_axes=False,
                         hspace=None, vspace=None, spacing_ref=None,
-                        marker_interval=None, variable_formats=None, labels='all'):
-    # ``marker_interval`` / ``variable_formats`` / ``labels``: as in uniplot.
+                        marker_interval=None, variable_formats=None, labels='all',
+                        xlabel=None, ylabel=None):
+    # ``marker_interval`` / ``labels``: as in uniplot.
+    # The variables are the series here, so each takes its ``variable_formats``
+    # attributes, else a color of the cycle and the dataset's own style.
+    # ``xlabel`` / ``ylabel`` replace the axis titles; ``ylabel`` only with a
+    # single y, since two y axes are told apart by their variables' names.
     marker_interval = _check_marker_interval(marker_interval)
     active_datasets = [d for d in list_of_datasets if d.select]
     if not active_datasets:
@@ -3504,6 +3551,7 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
 
     y_list = y if isinstance(y, list) else [y]
     axis_limits = axis_limits or {}
+    variable_formats = variable_formats or {}
     n_sets = len(active_datasets)
     nrows, ncols = _calc_grid(n_sets, nrows, ncols)
 
@@ -3532,6 +3580,27 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
     ))
 
     color_cycle = px.colors.qualitative.Plotly
+    var_colors = [variable_formats.get(yi, {}).get('color') or color_cycle[i % len(color_cycle)]
+                  for i, yi in enumerate(y_list)]
+
+    def series_style(dataset, yi, color, symbol):
+        """Mode, marker, line and opacity kwargs of ``yi``'s trace."""
+        own = variable_formats.get(yi, {})
+        fmt = _resolve_var_format(dataset, yi, variable_formats)
+        mode = '+'.join(['lines'] * bool(fmt['linestyle'])
+                        + ['markers'] * _markers_on(fmt['marker'], fmt['markersize'])) or 'none'
+        marker = dict(size=fmt['markersize'] or 6,
+                      **_fill_marker_kw(color, fmt['fill'], fmt['edgewidth']))
+        symbol = get_plotly_marker(own['marker']) if own.get('marker') else symbol
+        if symbol:
+            marker['symbol'] = symbol
+        line = dict(color=color, width=fmt['linewidth'])
+        if fmt['linestyle']:
+            line['dash'] = get_plotly_linestyle(fmt['linestyle'])
+        return dict(mode=mode, marker=marker, line=line,
+                    **({'opacity': own['alpha']} if own.get('alpha') is not None else {}))
+
+    listed = set()    # legend entry goes on each variable's first trace drawn
     primary_y = y_list[0]
     secondary_ys = y_list[1:]
     # Each panel's axis titles, None where it has none; placed after the loop,
@@ -3564,40 +3633,33 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
         elif dataset.order:
             df = df.sort_values(by=dataset.order)
 
-        line_dict = dict(width=dataset.linewidth)
-        if dataset.linestyle:
-            line_dict['dash'] = get_plotly_linestyle(dataset.linestyle)
-
         ds_sig, ds_dec = dataset.sig_figs, dataset.decimals
         num_fmt = _hover_fmt(ds_sig, '.2f', ds_dec)
         hover_cd, hover_lines = build_hover_data(df, valid_hover, ds_sig, ds_dec)
         hover_suffix = "".join(hover_lines)
 
         if primary_y in df.columns:
-            color0 = color_cycle[0]
+            color0 = var_colors[0]
             ht = (f"<b>{dataset.title}</b><br>{x_col}: %{{x:{num_fmt}}}"
                   f"<br>{primary_y}: %{{y:{num_fmt}}}{hover_suffix}<extra></extra>")
-            mode = '+'.join(['lines'] * bool(dataset.linestyle)
-                            + ['markers'] * (dataset.markersize != 0)) or 'none'
+            style = series_style(dataset, primary_y, color0, None)
             fig.add_trace(
                 _scatter_cls(len(df))(
                     x=df[x_col], y=df[primary_y],
-                    mode=mode,
                     name=primary_y, legendgroup=primary_y,
-                    showlegend=(idx_ds == 0),
-                    marker=dict(size=dataset.markersize or 6,
-                                **_fill_marker_kw(color0, dataset.fill, dataset.edgewidth)),
-                    line=dict(color=color0, **line_dict),
+                    showlegend=primary_y not in listed,
+                    **style,
                     customdata=hover_cd, hovertemplate=ht,
                     **_marker_interval_kw(
                         _marker_interval_for(marker_interval, dataset, primary_y,
                                              variable_formats),
-                        df[x_col], df[primary_y], mode),
+                        df[x_col], df[primary_y], style['mode']),
                 ),
                 row=row, col=col,
                 secondary_y=False if use_secondary else None,
             )
-            y_titles[idx_ds] = primary_y
+            listed.add(primary_y)
+            y_titles[idx_ds] = primary_y if use_secondary else ylabel or primary_y
             kw = dict(title_font=dict(color=color0),
                       tickfont=dict(color=color0),
                       row=row, col=col)
@@ -3611,33 +3673,27 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
         for k, yi in enumerate(secondary_ys):
             if yi not in df.columns:
                 continue
-            color_k = color_cycle[(k + 1) % len(color_cycle)]
+            color_k = var_colors[k + 1]
             ht = (f"<b>{dataset.title}</b><br>{x_col}: %{{x:{num_fmt}}}"
                   f"<br>{yi}: %{{y:{num_fmt}}}{hover_suffix}<extra></extra>")
-            mode = '+'.join(['lines'] * bool(dataset.linestyle)
-                            + ['markers'] * (dataset.markersize != 0)) or 'none'
+            style = series_style(dataset, yi, color_k, 'circle' if k == 0 else 'diamond')
             fig.add_trace(
                 _scatter_cls(len(df))(
                     x=df[x_col], y=df[yi],
-                    mode=mode,
                     name=yi, legendgroup=yi,
-                    showlegend=(idx_ds == 0),
-                    marker=dict(
-                        size=dataset.markersize or 6,
-                        symbol='circle' if k == 0 else 'diamond',
-                        **_fill_marker_kw(color_k, dataset.fill, dataset.edgewidth),
-                    ),
-                    line=dict(color=color_k, **line_dict),
+                    showlegend=yi not in listed,
+                    **style,
                     customdata=hover_cd, hovertemplate=ht,
                     **_marker_interval_kw(
                         _marker_interval_for(marker_interval, dataset, yi, variable_formats),
-                        df[x_col], df[yi], mode),
+                        df[x_col], df[yi], style['mode']),
                 ),
                 row=row, col=col, secondary_y=True,
             )
+            listed.add(yi)
 
         if use_secondary and secondary_ys:
-            color1 = color_cycle[1]
+            color1 = var_colors[1]
             y2_titles[idx_ds] = secondary_ys[0]
             kw = dict(title_font=dict(color=color1),
                       tickfont=dict(color=color1),
@@ -3646,7 +3702,7 @@ def uniplot_per_dataset(list_of_datasets, x, y, display_parms=None,
                 kw['range'] = axis_limits[secondary_ys[0]]
             fig.update_yaxes(secondary_y=True, **kw)
 
-        x_titles[idx_ds] = x
+        x_titles[idx_ds] = xlabel or x
         if x_lim:
             fig.update_xaxes(range=x_lim, row=row, col=col)
 
@@ -3691,6 +3747,10 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
     set's rows are narrowed by it before they are reduced, overlay sets'
     included. A set that can't evaluate a subplot's query sits it out; a
     query no set can evaluate raises.
+
+    Bars take their set's ``color`` (or the call's), ``alpha`` and ``fill``
+    (hollow, outlined in the color, when off); ``edge_color`` / ``edgewidth``
+    outline them once either is changed from its default.
 
     The x-axis title appears only on each column's bottom-most panel. By
     default each panel names its own variable on the y-axis (no subplot
@@ -3805,7 +3865,7 @@ def unibar(list_of_datasets, x, y, markers=None, variable_formats=None,
                 # the layout's barmode says, so only a grouped chart gets them.
                 **({'offsetgroup': offset_group, 'alignmentgroup': "bars"}
                    if barmode == 'group' else {}),
-                marker_color=ds.color if not color else color,
+                marker=_bar_marker(ds, color or ds.color, edge_default, edges=False),
                 opacity=ds.alpha,
                 showlegend=show_bar,
                 customdata=None if n_df is None else n_df[yi],
@@ -4003,16 +4063,7 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
     markers_list = markers if isinstance(markers, list) else ([markers] if markers else [])
     variable_formats = variable_formats or {}
     agg_func, agg_name = _resolve_agg(agg)
-    if not subplot_queries:
-        panels = [(d, None) for d in active_ds]
-    elif len(active_ds) == 1:
-        panels = [(active_ds[0], q) for q in subplot_queries]
-    elif len(subplot_queries) == len(active_ds):
-        panels = list(zip(active_ds, subplot_queries))
-    else:
-        raise ValueError(f"subplot_queries has {len(subplot_queries)} entries for "
-                         f"{len(active_ds)} subplots (one per bar set); give one "
-                         "per subplot.")
+    panels = _set_query_panels(active_ds, subplot_queries, 'bar set')
     n_panels = len(panels)
     nrows, ncols = _calc_grid(n_panels, nrows, ncols)
     rows = _PanelRows()
@@ -4024,7 +4075,8 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
 
     fig = make_subplots(rows=nrows, cols=ncols,
                         subplot_titles=subplot_titles or [
-                            d.title_format + (f" · {q}" if q else "") for d, q in panels])
+                            d.title_format + (f" · {q}" if q else "") for d, q in panels],
+                        **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
         darkmode, _suptitle_text(suptitle, "Dataset Bar Comparison"), figsize,
@@ -4187,7 +4239,8 @@ def unibar_per_dataset(list_of_datasets, x, y, markers=None, variable_formats=No
 def unibox(list_of_datasets, x, y, boxmode='group', points='outliers', notched=False,
            color=None, suptitle=None, xlabel=None, ylabel=None, subplot_titles=None,
            darkmode=False, figsize=(12, 8), ncols=None, nrows=None, 
-           y_lim=None, return_axes=False, hspace=None, vspace=None, spacing_ref=None):
+           y_lim=None, return_axes=False, hspace=None, vspace=None, spacing_ref=None,
+           subplot_queries=None):
     """
     Boxplot version of uniplot.
     Subplots are organized by Y-variables.
@@ -4196,10 +4249,19 @@ def unibox(list_of_datasets, x, y, boxmode='group', points='outliers', notched=F
     default each panel names its own variable on the y-axis (no subplot
     titles); passing ``ylabel`` reverts to a single shared y title on the
     first column, and ``subplot_titles`` restores per-panel titles.
+
+    ``subplot_queries`` gives one query string (or None) per subplot, which
+    narrows every set's rows there and is the subplot's title. A set
+    that can't evaluate it sits the subplot out; one no set can raises.
     """
     y_list = y if isinstance(y, list) else [y]
     n_y = len(y_list)
     nrows, ncols = _calc_grid(n_y, nrows, ncols)
+    queries = _panel_queries(subplot_queries, n_y)
+    rows = _PanelRows()
+    if subplot_titles is None and any(queries):
+        # The y-axis already names the variable.
+        subplot_titles = [q or str(yi) for yi, q in zip(y_list, queries)]
 
     fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles,
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
@@ -4212,12 +4274,14 @@ def unibox(list_of_datasets, x, y, boxmode='group', points='outliers', notched=F
 
     for ds in _in_draw_order(list_of_datasets):
         if not ds.select: continue
-        df = ds.cols([c for c in dict.fromkeys([x] + y_list) if c in ds.columns])
+        frames = {q: rows.frame(ds, [x] + y_list, q) for q in dict.fromkeys(queries)}
         listed = False   # legend entry goes on the set's first box drawn
 
         for idx_y, yi in enumerate(y_list):
             row, col = (idx_y // ncols) + 1, (idx_y % ncols) + 1
-            if yi not in df.columns: continue
+            df = frames[queries[idx_y]]
+            if df is None or x not in df.columns or yi not in df.columns: continue
+            if queries[idx_y] and df.empty: continue    # an empty box hides its legend entry
 
             fig.add_trace(go.Box(
                 x=df[x], 
@@ -4234,6 +4298,7 @@ def unibox(list_of_datasets, x, y, boxmode='group', points='outliers', notched=F
             ), row=row, col=col)
             listed = True
 
+    rows.check()
     _label_outer_axes(fig, n_y, ncols, xlabel or x, ylabel)
     if not ylabel:
         # No shared ylabel: each panel names its own variable on the y-axis,
@@ -4248,17 +4313,28 @@ def unibox(list_of_datasets, x, y, boxmode='group', points='outliers', notched=F
 def unibox_per_dataset(list_of_datasets, x, y, boxmode='group', points='outliers', notched=False,
                        suptitle=None, figsize=(12, 8), ncols=None, nrows=None, 
                        darkmode=False, y_lim=None, return_axes=False,
-                       hspace=None, vspace=None, spacing_ref=None):
+                       hspace=None, vspace=None, spacing_ref=None,
+                       variable_formats=None, xlabel=None, ylabel=None,
+                       subplot_queries=None):
     """
     Boxplot version of uniplot_per_dataset.
     Subplots are organized by Dataset.
+
+    The variables are the series here: each takes its ``variable_formats``
+    ``color`` (and ``alpha``), else a color of the default cycle.
+
+    ``subplot_queries`` gives one query string (or None) per dataset's panel,
+    or with a single dataset a panel per query, as in ``unibar_per_dataset``.
     """
     active_ds = [d for d in list_of_datasets if d.select]
     y_list = y if isinstance(y, list) else [y]
-    n_sets = len(active_ds)
+    panels = _set_query_panels(active_ds, subplot_queries)
+    n_sets = len(panels)
+    rows = _PanelRows()
+    variable_formats = variable_formats or {}
     nrows, ncols = _calc_grid(n_sets, nrows, ncols)
 
-    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=[d.title_format for d in active_ds],
+    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=[_query_title(d.title_format, q) for d, q in panels],
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
@@ -4268,28 +4344,46 @@ def unibox_per_dataset(list_of_datasets, x, y, boxmode='group', points='outliers
         legend=dict(orientation="h"),
     ))
 
-    for idx_ds, ds in enumerate(active_ds):
+    listed = set()    # legend entry goes on each variable's first box drawn
+    for idx_ds, (ds, query) in enumerate(panels):
         row, col = (idx_ds // ncols) + 1, (idx_ds % ncols) + 1
-        df = ds.cols([c for c in dict.fromkeys([x] + y_list) if c in ds.columns])
+        df = rows.frame(ds, [x] + y_list, query)
+        if df is None or (query and df.empty): continue
 
         for idx_y, yi in enumerate(y_list):
-            if yi not in df.columns: continue
+            if x not in df.columns or yi not in df.columns: continue
+            var_fmt = variable_formats.get(yi, {})
 
             fig.add_trace(go.Box(
                 x=df[x], 
                 y=df[yi],
                 name=yi,
                 legendgroup=yi,
-                marker_color=color_cycle[idx_y % len(color_cycle)],
+                marker_color=var_fmt.get('color') or color_cycle[idx_y % len(color_cycle)],
+                opacity=var_fmt.get('alpha'),
                 boxpoints=points,
                 notched=notched,
-                showlegend=(idx_ds == 0)
+                showlegend=yi not in listed
             ), row=row, col=col)
+            listed.add(yi)
 
-    fig.update_xaxes(title_text=x)
+    rows.check()
+    fig.update_xaxes(title_text=xlabel or x)
+    _label_outer_axes(fig, n_sets, ncols, ylabel=ylabel)
     if y_lim: fig.update_yaxes(range=y_lim)
 
     return _show_or_return(fig, return_axes)
+
+
+_HISTFUNC_LABELS = {'count': 'Count', 'sum': 'Sum', 'avg': 'Average', 'min': 'Min', 'max': 'Max'}
+
+
+def _histogram_ylabel(y, histfunc, histnorm):
+    """Title of a histogram's value axis: what ``histfunc`` does to ``y``, or
+    without a ``y`` what is counted."""
+    if y:
+        return f"{_HISTFUNC_LABELS.get(histfunc, histfunc)} of {y}"
+    return "Density" if "density" in histnorm else "Count"
 
 
 def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
@@ -4297,10 +4391,17 @@ def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
                  histnorm='', barmode='overlay', alpha=0.7,
                  color=None, suptitle=None, subplot_titles=None, darkmode=False,
                  figsize=(12, 8), ncols=None, nrows=None, x_lim=None, return_axes=False,
-                 opacity=None, hspace=None, vspace=None, spacing_ref=None):
+                 opacity=None, hspace=None, vspace=None, spacing_ref=None, xlabel=None, ylabel=None,
+                 subplot_queries=None):
     """
     Create a unified histogram for a list of datasets.
     Subplots are organized by Variable (x).
+
+    ``subplot_queries`` gives one query string (or None) per subplot, which
+    narrows every set's rows there and is added to the subplot's title. A set
+    that can't evaluate it sits the subplot out; one no set can raises.
+    With queries the panels of a variable share their bins (Plotly's
+    ``bingroup``), so their shapes compare.
     """
     if opacity is not None:
         warnings.warn("'opacity' is deprecated, use 'alpha'", DeprecationWarning, stacklevel=2)
@@ -4308,8 +4409,11 @@ def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
     x_list = x if isinstance(x, list) else [x]
     n_x = len(x_list)
     nrows, ncols = _calc_grid(n_x, nrows, ncols)
+    queries = _panel_queries(subplot_queries, n_x)
+    rows = _PanelRows()
 
-    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles or x_list,
+    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles or [
+                            _query_title(xi, q) for xi, q in zip(x_list, queries)],
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     fig.update_layout(**_base_layout(
         darkmode, _suptitle_text(suptitle, "Distribution Comparison"), figsize,
@@ -4321,8 +4425,7 @@ def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
 
     for ds in _in_draw_order(list_of_datasets):
         if not ds.select: continue
-        df = ds.cols([c for c in dict.fromkeys(x_list + ([y] if y else []))
-                      if c in ds.columns])
+        frames = {q: rows.frame(ds, x_list + [y], q) for q in dict.fromkeys(queries)}
 
         use_color = color if color else ds.color
         listed = False   # legend entry goes on the set's first histogram drawn
@@ -4330,7 +4433,8 @@ def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
         for idx_x, xi in enumerate(x_list):
             row, col = (idx_x // ncols) + 1, (idx_x % ncols) + 1
             
-            if xi not in df.columns: continue
+            df = frames[queries[idx_x]]
+            if df is None or xi not in df.columns: continue
 
             subset_cols = [xi] if y is None else [xi, y]
             if y and y not in df.columns: continue
@@ -4354,14 +4458,17 @@ def unihistogram(list_of_datasets, x, y=None, histfunc='sum', nbins=None,
             if y:
                 trace_args['y'] = clean_data[y]
                 trace_args['histfunc'] = histfunc
+            if subplot_queries:
+                trace_args['bingroup'] = f'x_{xi}'
 
             fig.add_trace(go.Histogram(**trace_args), row=row, col=col)
             listed = True
 
+    rows.check()
     if x_lim: fig.update_xaxes(range=x_lim)
 
-    y_label = f"Sum of {y}" if y else ("Density" if "density" in histnorm else "Count")
-    fig.update_yaxes(title_text=y_label)
+    if xlabel: fig.update_xaxes(title_text=xlabel)
+    fig.update_yaxes(title_text=ylabel or _histogram_ylabel(y, histfunc, histnorm))
 
     return _show_or_return(fig, return_axes)
 
@@ -4371,7 +4478,8 @@ def unihistogram_by_dataset(list_of_datasets, x, y=None, histfunc='sum', nbins=N
                             variable_formats=None,
                             color=None, suptitle=None, figsize=(12, 8), ncols=None, nrows=None,
                             darkmode=False, x_lim=None, return_axes=False,
-                            opacity=None, hspace=None, vspace=None, spacing_ref=None):
+                            opacity=None, hspace=None, vspace=None, spacing_ref=None, xlabel=None, ylabel=None,
+                            subplot_queries=None):
     """
     Create a unified histogram where Subplots are organized by Dataset.
 
@@ -4380,6 +4488,11 @@ def unihistogram_by_dataset(list_of_datasets, x, y=None, histfunc='sum', nbins=N
     variable's ``color`` (and/or ``alpha``), taking precedence over the global
     ``color`` arg and the default per-variable color cycle. Other format
     attributes have no meaning for a histogram and are ignored.
+
+    ``subplot_queries`` gives one query string (or None) per dataset's panel,
+    or with a single dataset a panel per query, as in ``unibar_per_dataset``.
+    With queries the panels of a variable share their bins (Plotly's
+    ``bingroup``), so their shapes compare.
     """
     if opacity is not None:
         warnings.warn("'opacity' is deprecated, use 'alpha'", DeprecationWarning, stacklevel=2)
@@ -4387,15 +4500,16 @@ def unihistogram_by_dataset(list_of_datasets, x, y=None, histfunc='sum', nbins=N
     variable_formats = variable_formats or {}
     active_ds = [d for d in list_of_datasets if d.select]
     x_list = x if isinstance(x, list) else [x]
-    n_sets = len(active_ds)
 
     if not active_ds:
         print("No datasets selected.")
         return None
 
-    nrows, ncols = _calc_grid(n_sets, nrows, ncols)
+    panels = _set_query_panels(active_ds, subplot_queries)
+    rows = _PanelRows()
+    nrows, ncols = _calc_grid(len(panels), nrows, ncols)
 
-    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=[d.title_format for d in active_ds],
+    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=[_query_title(d.title_format, q) for d, q in panels],
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref))
     color_cycle = px.colors.qualitative.Plotly
     fig.update_layout(**_base_layout(
@@ -4406,10 +4520,11 @@ def unihistogram_by_dataset(list_of_datasets, x, y=None, histfunc='sum', nbins=N
 
     xbins = _build_xbins(bin_size, bin_start, bin_end)
 
-    for idx_ds, ds in enumerate(active_ds):
+    listed = set()    # legend entry goes on each variable's first histogram drawn
+    for idx_ds, (ds, query) in enumerate(panels):
         row, col = (idx_ds // ncols) + 1, (idx_ds % ncols) + 1
-        df = ds.cols([c for c in dict.fromkeys(x_list + ([y] if y else []))
-                      if c in ds.columns])
+        df = rows.frame(ds, x_list + [y], query)
+        if df is None: continue
 
         for idx_x, xi in enumerate(x_list):
             if xi not in df.columns: continue
@@ -4440,19 +4555,23 @@ def unihistogram_by_dataset(list_of_datasets, x, y=None, histfunc='sum', nbins=N
                 nbinsx=nbins,
                 xbins=xbins,
                 histnorm=histnorm,
-                showlegend=(idx_ds == 0)
+                showlegend=xi not in listed
             )
 
             if y:
                 trace_args['y'] = clean_data[y]
                 trace_args['histfunc'] = histfunc
+            if subplot_queries:
+                trace_args['bingroup'] = f'x_{xi}'
 
             fig.add_trace(go.Histogram(**trace_args), row=row, col=col)
+            listed.add(xi)
 
+    rows.check()
     if x_lim: fig.update_xaxes(range=x_lim)
 
-    y_label = f"Sum of {y}" if y else ("Density" if "density" in histnorm else "Count")
-    fig.update_yaxes(title_text=y_label)
+    if xlabel: fig.update_xaxes(title_text=xlabel)
+    fig.update_yaxes(title_text=ylabel or _histogram_ylabel(y, histfunc, histnorm))
 
     return _show_or_return(fig, return_axes)
 
@@ -4605,7 +4724,7 @@ def _render_marginal(panels, marginal_x, marginal_y, marginal_size,
     n_rows_cells, n_cols_cells = 2 * nrows_b, 2 * ncols_b
 
     all_datasets = []
-    for _, dss, _, _ in panels:
+    for _, dss, _, _, _ in panels:
         all_datasets.extend(d for d in dss if d not in all_datasets)
     numeric_hue_info = _numeric_hue_info(all_datasets, hue, axis_limits)
     right_margin = max(80, len(numeric_hue_info) * 100)
@@ -4633,7 +4752,11 @@ def _render_marginal(panels, marginal_x, marginal_y, marginal_size,
     gap_y = _marginal_gap_fraction(nrows_b, main_share, figsize, spacing_ref, 1) if marginal_x else 0.0
 
     legend_seen = set()
-    for b_idx, (title, datasets, x_col, y_col) in enumerate(panels):
+    rows = _PanelRows()
+    # With queries, the histogram strips of a column share their bins across
+    # the blocks, so they compare.
+    share_bins = any(query for *_, query in panels)
+    for b_idx, (title, datasets, x_col, y_col, query) in enumerate(panels):
         br, bc = divmod(b_idx, ncols_b)
         bx0 = bc * (block_w + hs)
         by1 = 1 - br * (block_h + vs)
@@ -4716,7 +4839,8 @@ def _render_marginal(panels, marginal_x, marginal_y, marginal_size,
             needed = [x_col, y_col] + valid_hover
             if hue_in_cols: needed.append(cur_hue)
             if order_in_cols: needed.append(ds_order)
-            df = dataset.cols(list(dict.fromkeys(needed)))
+            df = rows.frame(dataset, needed, query)
+            if df is None: continue
             df = df.sort_values(by=ds_order) if order_in_cols else df.sort_index()
             df = df.dropna(subset=[x_col, y_col])
             if df.empty: continue
@@ -4768,9 +4892,12 @@ def _render_marginal(panels, marginal_x, marginal_y, marginal_size,
                 if not kind: continue
                 trace = _marginal_trace(kind, df[col_name], axis, cur_color, alpha,
                                         name, group, rank, nbins, xbins, histnorm)
+                if share_bins and kind == 'histogram':
+                    trace.bingroup = f'{axis}_{col_name}'
                 if trace is not None:
                     fig.add_trace(trace, row=cell[0], col=cell[1])
 
+    rows.check()
     _apply_hue_coloraxes(fig, numeric_hue_info)
     return fig
 
@@ -4782,7 +4909,7 @@ def unimarginal(list_of_datasets, x, y, marginal='histogram', marginal_x=None, m
                 darkmode=False, figsize=(12, 8), ncols=None, nrows=None,
                 x_lim=None, y_lim=None, axis_limits=None, legend='above', return_axes=False,
                 hspace=None, vspace=None, spacing_ref=None, marker_interval=None,
-                variable_formats=None):
+                variable_formats=None, subplot_queries=None):
     """Scatter of ``y`` against ``x`` with marginal distribution strips.
 
     One block per (x, y) pair — pairs form as in ``uniplot`` (equal-length
@@ -4794,15 +4921,23 @@ def unimarginal(list_of_datasets, x, y, marginal='histogram', marginal_x=None, m
     histogram binning arguments (``nbins``, ``bin_*``, ``histnorm``) and
     ``alpha`` apply to the strips only; the scatter takes each dataset's
     own styling, as ``uniplot`` does — ``marker_interval`` included.
+
+    ``subplot_queries`` gives one query string (or None) per subplot, which
+    narrows every set's rows there, strips included, and is the subplot's title. A set
+    that can't evaluate it sits the subplot out; one no set can raises.
     """
     pairs = _xy_pairs(x, y)
-    y_list = y if isinstance(y, list) else [y]
+    y_list = list(dict.fromkeys(y)) if isinstance(y, list) else [y]
     m_x, m_y = _resolve_marginal_kinds(marginal, marginal_x, marginal_y)
+    queries = _panel_queries(subplot_queries, len(pairs))
+    if not subplot_titles and any(queries):
+        # The axes already name the variables.
+        subplot_titles = [q or str(yi) for (_, yi), q in zip(pairs, queries)]
     titles = subplot_titles or [None] * len(pairs)
     if len(titles) < len(pairs):
         titles = list(titles) + [None] * (len(pairs) - len(titles))
     active = [d for d in list_of_datasets if d.select]
-    panels = [(titles[i], active, xi, yi) for i, (xi, yi) in enumerate(pairs)]
+    panels = [(titles[i], active, xi, yi, queries[i]) for i, (xi, yi) in enumerate(pairs)]
 
     axis_limits = dict(axis_limits or {})
     if x_lim and len(pairs) == 1: axis_limits[pairs[0][0]] = x_lim
@@ -4828,9 +4963,14 @@ def unimarginal_per_dataset(list_of_datasets, x, y, marginal='histogram', margin
                             darkmode=False, figsize=(12, 8), ncols=None, nrows=None,
                             x_lim=None, y_lim=None, axis_limits=None, legend='above',
                             return_axes=False, hspace=None, vspace=None, spacing_ref=None,
-                            marker_interval=None, variable_formats=None):
+                            marker_interval=None, variable_formats=None,
+                            subplot_queries=None):
     """``unimarginal`` with one block per selected dataset for a single
-    ``x`` / ``y`` pair (a one-element list is accepted for either)."""
+    ``x`` / ``y`` pair (a one-element list is accepted for either).
+
+    ``subplot_queries`` gives one query string (or None) per dataset's panel,
+    or with a single dataset a panel per query, as in ``unibar_per_dataset``.
+    """
     if isinstance(x, list):
         if len(x) != 1:
             raise ValueError("plot_marginal(by='sets') takes a single x variable")
@@ -4844,7 +4984,8 @@ def unimarginal_per_dataset(list_of_datasets, x, y, marginal='histogram', margin
     if not active:
         print("No datasets selected.")
         return None
-    panels = [(d.title_format, [d], x, y) for d in active]
+    panels = [(_query_title(d.title_format, q), [d], x, y, q)
+              for d, q in _set_query_panels(active, subplot_queries)]
 
     axis_limits = dict(axis_limits or {})
     if x_lim: axis_limits[x] = x_lim
@@ -4861,7 +5002,7 @@ def unimarginal_per_dataset(list_of_datasets, x, y, marginal='histogram', margin
 
 
 def _add_contour_overlays(fig, overlay_datasets, x, y, n_subplots, ncols, darkmode,
-                          thetaunit=None):
+                          thetaunit=None, queries=None):
     """Draw each overlay dataset's ``(x, y)`` on top of every contour subplot.
 
     Used by the contour builders to lay discrete sample points — or, when a set
@@ -4881,6 +5022,10 @@ def _add_contour_overlays(fig, overlay_datasets, x, y, n_subplots, ncols, darkmo
 
     With ``thetaunit`` the subplots are polar (:func:`unipolar_contour`):
     ``x`` is then the angle, in that unit, and ``y`` the radius.
+
+    ``queries`` gives each subplot's ``subplot_queries`` entry, which narrows
+    the overlay sets' rows there too. An overlay set that can't evaluate it is
+    drawn whole: a boundary line rarely has the columns the data is split by.
     """
     if not overlay_datasets:
         return
@@ -4890,14 +5035,21 @@ def _add_contour_overlays(fig, overlay_datasets, x, y, n_subplots, ncols, darkmo
     # Fetch and style each overlay set once (the same trace repeats on every
     # cell, so re-slicing the set per cell only multiplied the cost), then add
     # traces cell-major to keep the original draw/legend order.
-    prepared = []
-    for ds in _in_draw_order(overlay_datasets):
+    queries = queries or [None] * n_subplots
+    rows = _PanelRows()
+    prepared = {q: [] for q in queries}
+    for query, ds in itertools.product(prepared, _in_draw_order(overlay_datasets)):
         ds_cols = ds.columns
         if x not in ds_cols or y not in ds_cols:
             continue
 
         order_in_cols = ds.order and ds.order != 'index' and ds.order in ds_cols
-        df = ds.cols(list(dict.fromkeys([x, y] + ([ds.order] if order_in_cols else []))))
+        cols = [x, y] + ([ds.order] if order_in_cols else [])
+        df = rows.frame(ds, cols, query)
+        if df is None:
+            df = rows.frame(ds, cols)
+        elif query and df.empty:
+            continue
 
         # Connect points in the set's own order so a hand-drawn boundary
         # keeps its shape (an `order` column if set, else original rows).
@@ -4922,14 +5074,15 @@ def _add_contour_overlays(fig, overlay_datasets, x, y, n_subplots, ncols, darkmo
                          dash=get_plotly_linestyle(ds.linestyle))
         opacity = _split_alpha(ds.get_format_dict(), ds.color, marker_dict, line_dict)
         thin = _marker_interval_kw(ds.marker_interval, df[x], df[y], mode)
-        prepared.append((ds, df, mode, marker_dict, line_dict, opacity, thin))
+        prepared[query].append((ds, df, mode, marker_dict, line_dict, opacity, thin))
 
     # Polar subplots take (theta, r) and name them so in the hover template.
     trace_cls, (hx, hy) = ((go.Scatter, ('x', 'y')) if thetaunit is None
                            else (go.Scatterpolar, ('theta', 'r')))
+    listed = set()    # legend entry goes on each set's first trace
     for cell in range(n_subplots):
         row, col = (cell // ncols) + 1, (cell % ncols) + 1
-        for ds, df, mode, marker_dict, line_dict, opacity, thin in prepared:
+        for ds, df, mode, marker_dict, line_dict, opacity, thin in prepared[queries[cell]]:
             coords = ({'x': df[x], 'y': df[y]} if thetaunit is None
                       else {'theta': df[x], 'r': df[y], 'thetaunit': thetaunit})
             fig.add_trace(trace_cls(
@@ -4941,13 +5094,35 @@ def _add_contour_overlays(fig, overlay_datasets, x, y, n_subplots, ncols, darkmo
                 marker=marker_dict,
                 line=line_dict,
                 opacity=opacity,
-                showlegend=(cell == 0),
+                showlegend=ds.index not in listed,
                 hovertemplate=(f"<b>{ds.title}</b><br>"
                                f"{x}: %{{{hx}:{_hover_fmt(ds.sig_figs, '.3g', ds.decimals)}}}<br>"
                                f"{y}: %{{{hy}:{_hover_fmt(ds.sig_figs, '.3g', ds.decimals)}}}"
                                f"<extra></extra>"),
                 **thin,
             ), row=row, col=col)
+            listed.add(ds.index)
+
+
+def _share_contour_ranges(fig):
+    """Give every contour of a z column (named by its colorbar title) one
+    color range, so its levels and the one colorbar drawn for it read the
+    same in every ``subplot_queries`` panel. A ``scale()`` limit, already on
+    the traces, is kept."""
+    ranges = {}
+    traces = [tr for tr in fig.data if tr.type == 'contour' and tr.zmin is None]
+    for tr in traces:
+        z = pd.to_numeric(pd.Series(np.asarray(tr.z, dtype=object).ravel()),
+                          errors='coerce').to_numpy(dtype=float)
+        z = z[np.isfinite(z)]
+        if len(z):
+            name = tr.colorbar.title.text
+            lo, hi = ranges.get(name, (np.inf, -np.inf))
+            ranges[name] = (min(lo, float(z.min())), max(hi, float(z.max())))
+    for tr in traces:
+        if tr.colorbar.title.text in ranges:
+            tr.zmin, tr.zmax = ranges[tr.colorbar.title.text]
+
 
 # How contour boundaries are drawn when ``contour`` / ``polar`` (with z) leave
 # ``color`` / ``linestyle`` / ``linewidth`` at None. Passing ``'set'`` for one
@@ -5001,7 +5176,7 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
                darkmode=False, figsize=(12, 8), ncols=None, nrows=None,
                axis_limits=None, return_axes=False,
                hspace=None, vspace=None, spacing_ref=None,
-               color=None, linestyle=None, linewidth=None):
+               color=None, linestyle=None, linewidth=None, subplot_queries=None):
     """
     Create a unified contour plot for a list of datasets.
     Subplots are organized by Z-variables.
@@ -5016,6 +5191,11 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
     ``contours_coloring='lines'`` explicitly keeps Plotly's colorscale-by-z
     line coloring, which ignores a line color (``linestyle``/``linewidth``
     still apply).
+
+    ``subplot_queries`` gives one query string (or None) per subplot, which
+    narrows every set's rows there and is added to the subplot's title. A set
+    that can't evaluate it sits the subplot out; one no set can raises.
+    With queries every panel of a z column has the same color range.
     """
     z_list = z if isinstance(z, list) else [z]
     n_z = len(z_list)
@@ -5027,6 +5207,8 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
         return None
 
     nrows, ncols = _calc_grid(n_z, nrows, ncols)
+    queries = _panel_queries(subplot_queries, n_z)
+    rows = _PanelRows()
 
     # Filled contours from several sets would hide each other, so a multi-set
     # plot draws bare boundaries instead. 'none' — not Plotly's 'lines'
@@ -5040,7 +5222,8 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
     # A panel with a colorbar carries it (bar, tick labels, title) on its
     # right, which the column gap has to hold on top of the next panel's y
     # axis; without one the normal gap and right margin are enough.
-    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles or z_list,
+    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=subplot_titles or [
+                            _query_title(zi, q) for zi, q in zip(z_list, queries)],
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref,
                                            h_px=160 if show_colorbars else None))
     fig.update_layout(**_base_layout(
@@ -5050,13 +5233,16 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
         legend=dict(orientation="h"),
     ))
 
-    for idx_ds, ds in enumerate(active_ds):
-        df = ds.cols([c for c in dict.fromkeys([x, y] + z_list) if c in ds.columns])
-        if x not in df.columns or y not in df.columns:
+    # A set's legend entry and a z's colorbar go on the first field drawn for it.
+    listed, scaled = set(), set()
+    for ds in active_ds:
+        if x not in ds.columns or y not in ds.columns:
             continue
+        frames = {q: rows.frame(ds, [x, y] + z_list, q) for q in dict.fromkeys(queries)}
 
         for idx_z, zi in enumerate(z_list):
-            if zi not in df.columns: continue
+            df = frames[queries[idx_z]]
+            if df is None or zi not in df.columns: continue
             row, col = (idx_z // ncols) + 1, (idx_z % ncols) + 1
 
             clean_df = df.dropna(subset=[x, y, zi])
@@ -5068,7 +5254,7 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
                     res=interp_res, method=interp_method
                 )
                 if plot_x is None:
-                    print(f"Skipping contour trace for set {ds.index} (Z={zi}): Insufficient points or collinear data.")
+                    print(f"Skipping contour trace for set {ds.index} (Z={_query_title(zi, queries[idx_z])}): Insufficient points or collinear data.")
                     continue
             else:
                 plot_x, plot_y, plot_z = clean_df[x], clean_df[y], clean_df[zi]
@@ -5099,8 +5285,8 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
                 contours_coloring=use_coloring,
                 ncontours=ncontours, 
                 line=_contour_line_style(ds, use_coloring, color, linestyle, linewidth),
-                showscale=(show_colorbars and idx_ds == 0),
-                showlegend=(idx_z == 0),
+                showscale=(show_colorbars and zi not in scaled),
+                showlegend=ds.index not in listed,
                 colorbar=dict(
                     title=zi,
                     x=cb_x,
@@ -5114,8 +5300,13 @@ def unicontour(list_of_datasets, x, y, z, contours_coloring='fill', colorscale=N
                                f"{zi}: %{{z:{_hover_fmt(ds.sig_figs, '.3g', ds.decimals)}}}"
                                f"<extra></extra>")
             ), row=row, col=col)
+            listed.add(ds.index)
+            scaled.add(zi)
 
-    _add_contour_overlays(fig, overlay_datasets, x, y, n_z, ncols, darkmode)
+    rows.check()
+    if subplot_queries:
+        _share_contour_ranges(fig)
+    _add_contour_overlays(fig, overlay_datasets, x, y, n_z, ncols, darkmode, queries=queries)
 
     fig.update_xaxes(title_text=xlabel or x)
     fig.update_yaxes(title_text=ylabel or y)
@@ -5128,7 +5319,8 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
                            suptitle=None, figsize=(12, 8), ncols=None, nrows=None,
                            darkmode=False, axis_limits=None, return_axes=False,
                            hspace=None, vspace=None, spacing_ref=None,
-                           color=None, linestyle=None, linewidth=None):
+                           color=None, linestyle=None, linewidth=None,
+                           xlabel=None, ylabel=None, subplot_queries=None):
     """
     Contour plot where Subplots are organized by Dataset.
 
@@ -5138,20 +5330,26 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
     so the fills don't hide each other; each z keeps its own colorbar and
     colors its lines from the colorscale, so ``color`` doesn't apply in that
     case (``linestyle`` and ``linewidth`` still do).
+
+    ``subplot_queries`` gives one query string (or None) per dataset's panel,
+    or with a single dataset a panel per query, as in ``unibar_per_dataset``.
+    With queries every panel of a z column has the same color range.
     """
     active_ds = [d for d in list_of_datasets if d.select]
     z_list = z if isinstance(z, list) else [z]
-    n_sets = len(active_ds)
     axis_limits = axis_limits or {}
 
     if not active_ds:
         print("No datasets selected.")
         return None
 
+    panels = _set_query_panels(active_ds, subplot_queries)
+    n_sets = len(panels)
+    rows = _PanelRows()
     nrows, ncols = _calc_grid(n_sets, nrows, ncols)
 
     # One colorbar per z variable per panel, stacked to the right of it.
-    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=[d.title_format for d in active_ds],
+    fig = make_subplots(rows=nrows, cols=ncols, subplot_titles=[_query_title(d.title_format, q) for d, q in panels],
                         **_subplot_spacing(nrows, ncols, figsize, hspace, vspace, spacing_ref,
                                            h_px=160 + 52 * (len(z_list) - 1)))
     fig.update_layout(**_base_layout(
@@ -5161,9 +5359,11 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
         legend=dict(orientation="h"),
     ))
 
-    for idx_ds, ds in enumerate(active_ds):
+    listed = set()    # legend entry and colorbar go on each z's first field drawn
+    for idx_ds, (ds, query) in enumerate(panels):
         row, col = (idx_ds // ncols) + 1, (idx_ds % ncols) + 1
-        df = ds.cols([c for c in dict.fromkeys([x, y] + z_list) if c in ds.columns])
+        df = rows.frame(ds, [x, y] + z_list, query)
+        if df is None: continue
 
         if x not in df.columns or y not in df.columns: continue
 
@@ -5180,6 +5380,9 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
                     clean_df[x], clean_df[y], clean_df[zi], 
                     res=interp_res, method=interp_method
                 )
+                if plot_x is None:
+                    print(f"Skipping contour trace for set {ds.index} (Z={_query_title(zi, query)}): Insufficient points or collinear data.")
+                    continue
             else:
                 plot_x, plot_y, plot_z = clean_df[x], clean_df[y], clean_df[zi]
 
@@ -5208,8 +5411,8 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
                 contours_coloring=use_coloring,
                 ncontours=ncontours,
                 line=_contour_line_style(ds, use_coloring, color, linestyle, linewidth),
-                showscale=(idx_ds == 0),
-                showlegend=(idx_ds == 0),
+                showscale=zi not in listed,
+                showlegend=zi not in listed,
                 colorbar=dict(
                     title=zi,
                     x=cb_x,
@@ -5223,11 +5426,16 @@ def unicontour_per_dataset(list_of_datasets, x, y, z, contours_coloring='fill', 
                                f"Value: %{{z:{_hover_fmt(ds.sig_figs, '.3g', ds.decimals)}}}"
                                f"<extra></extra>")
             ), row=row, col=col)
+            listed.add(zi)
 
-    _add_contour_overlays(fig, overlay_datasets, x, y, n_sets, ncols, darkmode)
+    rows.check()
+    if subplot_queries:
+        _share_contour_ranges(fig)
+    _add_contour_overlays(fig, overlay_datasets, x, y, n_sets, ncols, darkmode,
+                          queries=[q for _, q in panels])
 
-    fig.update_xaxes(title_text=x)
-    fig.update_yaxes(title_text=y)
+    fig.update_xaxes(title_text=xlabel or x)
+    fig.update_yaxes(title_text=ylabel or y)
 
     return _show_or_return(fig, return_axes)
 
@@ -5983,7 +6191,7 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
              suptitle=None, subplot_titles=None, darkmode=False, legend='above',
              figsize=(12, 8), ncols=None, nrows=None, axis_limits=None,
              return_axes=False, hspace=None, vspace=None, spacing_ref=None,
-             marker_interval=None, variable_formats=None):
+             marker_interval=None, variable_formats=None, subplot_queries=None):
     """
     Polar scatter / line plot, a subplot per ``(x, y)`` pair (paired as
     :func:`uniplot` pairs them), the datasets overlaid. ``x`` is the angle,
@@ -5997,6 +6205,10 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
     Subplots are titled with their radius column (``"y vs x"`` when the
     angles differ). ``marker_interval`` and ``variable_formats`` work as in
     :func:`uniplot`.
+
+    ``subplot_queries`` gives one query string (or None) per subplot, which
+    narrows every set's rows there and is added to the subplot's title. A set
+    that can't evaluate it sits the subplot out; one no set can raises.
     """
     marker_interval = _check_marker_interval(marker_interval)
     axis_limits = axis_limits or {}
@@ -6008,7 +6220,10 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
     numeric_hue_info = _numeric_hue_info(list_of_datasets, None, axis_limits)
 
     one_x = len({xi for xi, _ in pairs}) == 1
-    titles = subplot_titles or [yi if one_x else f"{yi} vs {xi}" for xi, yi in pairs]
+    queries = _panel_queries(subplot_queries, n_plots)
+    rows = _PanelRows()
+    titles = subplot_titles or [_query_title(yi if one_x else f"{yi} vs {xi}", q)
+                                for (xi, yi), q in zip(pairs, queries)]
     fig = _polar_figure(n_plots, nrows, ncols, figsize, titles, hspace, vspace, spacing_ref,
                         sectors=_polar_sectors(pairs, thetaunit, direction, rotation,
                                                axis_limits))
@@ -6048,13 +6263,19 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
         needed = [c for _, xi, yi in resolved for c in (xi, yi)]
         needed += ([cur_hue] if hue_in_cols else []) + valid_hover
         needed += [ds_order] if order_in_cols else []
-        base_df = dataset.cols(list(dict.fromkeys(needed)))
-        base_df = (base_df.sort_values(by=ds_order) if order_in_cols
-                   else base_df.sort_index())
+        frames = {}
+        for q in dict.fromkeys(queries[i] for i, _, _ in resolved):
+            frame = rows.frame(dataset, needed, q)
+            if frame is not None and not (q and frame.empty):
+                frames[q] = (frame.sort_values(by=ds_order) if order_in_cols
+                             else frame.sort_index())
+        listed = False   # legend entry goes on the set's first trace
 
         for i, xi, yi in resolved:
             req = [xi, yi] + ([cur_hue] if hue_in_cols else []) + valid_hover
-            df = base_df[list(dict.fromkeys(req))]
+            if queries[i] not in frames:
+                continue
+            df = frames[queries[i]][list(dict.fromkeys(req))]
             custom_data, hover_lines = build_hover_data(df, valid_hover, cur_sig, cur_dec)
             ht = (f"<b><u>Set: {cur_idx}</u></b><br><b>{cur_title}</b><br>"
                   f"{xi}: %{{theta:{num_fmt}}}<br>{yi}: %{{r:{num_fmt}}}"
@@ -6076,11 +6297,12 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
                 legendrank=1000 + cur_idx,
                 marker=marker_dict, line=line_dict, opacity=cur_opacity,
                 customdata=custom_data, hovertemplate=ht,
-                showlegend=(i == resolved[0][0]),
+                showlegend=not listed,
                 **_marker_interval_kw(
                     _marker_interval_for(marker_interval, dataset, yi, variable_formats),
                     df[xi], df[yi], mode),
             ), row=row, col=col)
+            listed = True
 
             if cur_reg_order:
                 rx, ry, fit_label = _calculate_regression(df, xi, yi, cur_reg_order)
@@ -6094,6 +6316,7 @@ def unipolar(list_of_datasets, x, y, color=None, display_parms=None,
                         opacity=cur_opacity, hoverinfo='skip', showlegend=False,
                     ), row=row, col=col)
 
+    rows.check()
     _apply_hue_coloraxes(fig, numeric_hue_info)
     return _show_or_return(fig, return_axes)
 
@@ -6104,7 +6327,7 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
                          suptitle=None, darkmode=False, legend='above',
                          figsize=(12, 8), ncols=None, nrows=None, axis_limits=None,
                          return_axes=False, hspace=None, vspace=None, spacing_ref=None,
-                         marker_interval=None):
+                         marker_interval=None, subplot_queries=None):
     """
     Polar scatter / line plot, a subplot per dataset, its ``y`` columns (the
     radii) overlaid against one ``x`` (the angle, the first if a list).
@@ -6115,6 +6338,9 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
     dataset, with any ``var_format`` override per attribute
     (``_resolve_var_format``). The legend lists the variables. A call-level
     ``marker_interval`` overrides both.
+
+    ``subplot_queries`` gives one query string (or None) per dataset's panel,
+    or with a single dataset a panel per query, as in ``unibar_per_dataset``.
     """
     marker_interval = _check_marker_interval(marker_interval)
     active = [d for d in list_of_datasets if d.select]
@@ -6124,11 +6350,14 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
     y_list = y if isinstance(y, list) else [y]
     x0 = x[0] if isinstance(x, list) else x
     formats = _style_by_formats(y_list, 'color', variable_formats, color_cycle)
-    n_sets = len(active)
+    panels = _set_query_panels(active, subplot_queries)
+    rows = _PanelRows()
+    n_sets = len(panels)
     nrows, ncols = _calc_grid(n_sets, nrows, ncols)
 
     cells = [(x0, y_list[0])] * n_sets
-    fig = _polar_figure(n_sets, nrows, ncols, figsize, [d.title_format for d in active],
+    fig = _polar_figure(n_sets, nrows, ncols, figsize,
+                        [_query_title(d.title_format, q) for d, q in panels],
                         hspace, vspace, spacing_ref,
                         sectors=_polar_sectors(cells, thetaunit, direction, rotation,
                                                axis_limits))
@@ -6137,7 +6366,7 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
     _style_polar_axes(fig, cells, thetaunit, direction, rotation, hole, axis_limits)
 
     listed = set()
-    for cell, dataset in enumerate(active):
+    for cell, (dataset, query) in enumerate(panels):
         base_cols = dataset.columns
         ys = [yi for yi in y_list if yi in base_cols]
         if x0 not in base_cols or not ys:
@@ -6145,8 +6374,10 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
         valid_hover = [p for p in (display_parms or []) if p in base_cols]
         order_in_cols = (bool(dataset.order) and dataset.order != 'index'
                          and dataset.order in base_cols)
-        df = dataset.cols(list(dict.fromkeys(
-            [x0] + ys + valid_hover + ([dataset.order] if order_in_cols else []))))
+        df = rows.frame(dataset, [x0] + ys + valid_hover
+                        + ([dataset.order] if order_in_cols else []), query)
+        if df is None or (query and df.empty):
+            continue
         df = df.sort_values(by=dataset.order) if order_in_cols else df.sort_index()
         num_fmt = _hover_fmt(dataset.sig_figs, '.2f', dataset.decimals)
         hover_cd, hover_lines = build_hover_data(df, valid_hover, dataset.sig_figs,
@@ -6172,31 +6403,37 @@ def unipolar_per_dataset(list_of_datasets, x, y, variable_formats=None, color_cy
             ), row=row, col=col)
             listed.add(yi)
 
+    rows.check()
     return _show_or_return(fig, return_axes)
 
 
 def _gather_polar_fields(active, x, y, z_list, thetaunit, interp_res, interp_method,
-                         interpolate, cell_of):
+                         interpolate, cell_of, query_of=lambda k, m: None):
     """Grid every (dataset, z column) of a polar contour plot:
     ``[(cell, dataset, z column, field), ...]``. ``cell_of(dataset_position,
-    z_position)`` names the subplot. A set whose samples can't be contoured is
+    z_position)`` names the subplot, and ``query_of`` its ``subplot_queries`` entry. A set whose samples can't be contoured is
     skipped with a message, as :func:`unicontour` does."""
     fields = []
+    rows = _PanelRows()
     for k, ds in enumerate(active):
         cols = ds.columns
         if x not in cols or y not in cols:
             continue
-        df = ds.cols([c for c in dict.fromkeys([x, y] + z_list) if c in cols])
+        frames = {q: rows.frame(ds, [x, y] + z_list, q)
+                  for q in dict.fromkeys(query_of(k, m) for m in range(len(z_list)))}
         for m, zi in enumerate(z_list):
-            if zi not in df.columns:
+            query = query_of(k, m)
+            df = frames[query]
+            if df is None or zi not in df.columns or (query and df.empty):
                 continue
             field = _polar_field(_theta_degrees(df[x], thetaunit), df[y], df[zi],
                                  res=interp_res, method=interp_method,
                                  interpolate=interpolate)
             if isinstance(field, str):
-                print(f"Skipping polar contour for set {ds.index} (Z={zi}): {field}.")
+                print(f"Skipping polar contour for set {ds.index} (Z={_query_title(zi, query)}): {field}.")
                 continue
             fields.append((cell_of(k, m), ds, zi, field))
+    rows.check()
     return fields
 
 
@@ -6207,7 +6444,7 @@ def unipolar_contour(list_of_datasets, x, y, z, contours_coloring='fill', colors
                      suptitle=None, subplot_titles=None, darkmode=False, legend='above',
                      figsize=(12, 8), ncols=None, nrows=None, axis_limits=None,
                      return_axes=False, hspace=None, vspace=None, spacing_ref=None,
-                     color=None, linestyle=None, linewidth=None):
+                     color=None, linestyle=None, linewidth=None, subplot_queries=None):
     """
     Polar contour map, a subplot per ``z`` column, the datasets overlaid.
     ``x`` is the angle and ``y`` the radius, as in :func:`unipolar`.
@@ -6219,6 +6456,10 @@ def unipolar_contour(list_of_datasets, x, y, z, contours_coloring='fill', colors
     More than one set turns the default ``'fill'`` into bare boundaries
     (``'none'``), which ``color='set'`` tells apart, and ``'lines'`` colors
     each level's line from the colorscale instead.
+
+    ``subplot_queries`` gives one query string (or None) per subplot, which
+    narrows every set's rows there and is added to the subplot's title. A set
+    that can't evaluate it sits the subplot out; one no set can raises.
     """
     z_list = z if isinstance(z, list) else [z]
     axis_limits = axis_limits or {}
@@ -6232,11 +6473,15 @@ def unipolar_contour(list_of_datasets, x, y, z, contours_coloring='fill', colors
                 else contours_coloring)
     show_colorbars = coloring != 'none'
 
+    queries = _panel_queries(subplot_queries, n_z)
     fields = _gather_polar_fields(active, x, y, z_list, thetaunit, interp_res,
-                                  interp_method, interpolate, lambda k, m: m)
+                                  interp_method, interpolate, lambda k, m: m,
+                                  lambda k, m: queries[m])
     cells = [(x, y)] * n_z
-    fig = _polar_figure(n_z, nrows, ncols, figsize, subplot_titles or z_list, hspace,
-                        vspace, spacing_ref,
+    fig = _polar_figure(n_z, nrows, ncols, figsize,
+                        subplot_titles or [_query_title(zi, q)
+                                           for zi, q in zip(z_list, queries)],
+                        hspace, vspace, spacing_ref,
                         h_px=(160 + _POLAR_COLORBAR_GAP_PX) if show_colorbars else None,
                         sectors=_polar_sectors(cells, thetaunit, direction, rotation,
                                                axis_limits))
@@ -6271,7 +6516,7 @@ def unipolar_contour(list_of_datasets, x, y, z, contours_coloring='fill', colors
             fig.add_trace(tr, row=row, col=col)
 
     _add_contour_overlays(fig, overlay_datasets, x, y, n_z, ncols, darkmode,
-                          thetaunit=thetaunit)
+                          thetaunit=thetaunit, queries=queries)
     return _show_or_return(fig, return_axes)
 
 
@@ -6284,7 +6529,8 @@ def unipolar_contour_per_dataset(list_of_datasets, x, y, z, contours_coloring='f
                                  figsize=(12, 8), ncols=None, nrows=None,
                                  axis_limits=None, return_axes=False,
                                  hspace=None, vspace=None, spacing_ref=None,
-                                 color=None, linestyle=None, linewidth=None):
+                                 color=None, linestyle=None, linewidth=None,
+                                 subplot_queries=None):
     """
     Polar contour map, a subplot per dataset, its ``z`` columns overlaid.
 
@@ -6294,6 +6540,9 @@ def unipolar_contour_per_dataset(list_of_datasets, x, y, z, contours_coloring='f
     so one colorbar per ``z`` reads for them all: it hangs right of the grid,
     or beside the first panel when ``legend='right'`` has that margin.
     Boundaries are styled as in :func:`unicontour_per_dataset`.
+
+    ``subplot_queries`` gives one query string (or None) per dataset's panel,
+    or with a single dataset a panel per query, as in ``unibar_per_dataset``.
     """
     active = [d for d in list_of_datasets if d.select]
     if not active:
@@ -6301,7 +6550,8 @@ def unipolar_contour_per_dataset(list_of_datasets, x, y, z, contours_coloring='f
         return None
     z_list = z if isinstance(z, list) else [z]
     axis_limits = axis_limits or {}
-    n_sets = len(active)
+    panels = _set_query_panels(active, subplot_queries)
+    n_sets = len(panels)
     nrows, ncols = _calc_grid(n_sets, nrows, ncols)
     coloring = ('lines' if len(z_list) > 1 and contours_coloring == 'fill'
                 else contours_coloring)
@@ -6311,10 +6561,12 @@ def unipolar_contour_per_dataset(list_of_datasets, x, y, z, contours_coloring='f
     beside = show_colorbars and legend == 'right'
     extra_bars = _POLAR_COLORBAR_STEP_PX * (len(z_list) - 1)
 
-    fields = _gather_polar_fields(active, x, y, z_list, thetaunit, interp_res,
-                                  interp_method, interpolate, lambda k, m: k)
+    fields = _gather_polar_fields([d for d, _ in panels], x, y, z_list, thetaunit, interp_res,
+                                  interp_method, interpolate, lambda k, m: k,
+                                  lambda k, m: panels[k][1])
     cells = [(x, y)] * n_sets
-    fig = _polar_figure(n_sets, nrows, ncols, figsize, [d.title_format for d in active],
+    fig = _polar_figure(n_sets, nrows, ncols, figsize,
+                        [_query_title(d.title_format, q) for d, q in panels],
                         hspace, vspace, spacing_ref,
                         h_px=(160 + _POLAR_COLORBAR_GAP_PX + extra_bars) if beside else None,
                         sectors=_polar_sectors(cells, thetaunit, direction, rotation,
@@ -6353,7 +6605,7 @@ def unipolar_contour_per_dataset(list_of_datasets, x, y, z, contours_coloring='f
             fig.add_trace(tr, row=row, col=col)
 
     _add_contour_overlays(fig, overlay_datasets, x, y, n_sets, ncols, darkmode,
-                          thetaunit=thetaunit)
+                          thetaunit=thetaunit, queries=[q for _, q in panels])
     return _show_or_return(fig, return_axes)
 
 _BAR_AGG_NAMES = ('mean', 'sum', 'min', 'max', 'median', 'std', 'var',
@@ -6447,6 +6699,36 @@ class _PanelRows:
                 raise ValueError(f"subplot query {q!r} failed on every set: {err}")
 
 
+def _panel_queries(subplot_queries, n):
+    """``subplot_queries`` as one entry per each of ``n`` subplots."""
+    if not subplot_queries:
+        return [None] * n
+    if len(subplot_queries) != n:
+        raise ValueError(f"subplot_queries has {len(subplot_queries)} entries for "
+                         f"{n} subplots; give one per subplot.")
+    return list(subplot_queries)
+
+
+def _set_query_panels(active, subplot_queries, what='selected set'):
+    """The ``(dataset, query)`` of each panel of a by='sets' layout: a panel
+    per set, or with a lone set one per query. ``what`` names the sets in the
+    error for a wrong number of queries."""
+    if not subplot_queries:
+        return [(d, None) for d in active]
+    if len(active) == 1:
+        return [(active[0], q) for q in subplot_queries]
+    if len(subplot_queries) != len(active):
+        raise ValueError(f"subplot_queries has {len(subplot_queries)} entries for "
+                         f"{len(active)} subplots (one per {what}); give one "
+                         "per subplot.")
+    return list(zip(active, subplot_queries))
+
+
+def _query_title(name, query):
+    """A panel title naming what the panel shows and its query."""
+    return f"{name} · {query}" if query else name
+
+
 def _query_label(query):
     """A ``subplot_queries`` entry as a panel or category label."""
     return query or "all rows"
@@ -6506,7 +6788,7 @@ def _fmt_value(value, sig_figs=None, decimals=None):
 def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable_formats=None,
                          suptitle=None, darkmode=False,
                          figsize=(12, 8), axis_limits=None, return_axes=False,
-                         subplot_queries=None):
+                         subplot_queries=None, xlabel=None):
     """
     Creates a single grouped bar chart where the X-axis is the Dataset name,
     and the bars are the different Y-variables, each scaled to their own Y-axis.
@@ -6514,12 +6796,14 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
     (or overlay glyph) reports the aggregate as ``<agg>: <value> (n=<points>)``,
     where n counts the valid (non-NaN) rows that fed the aggregation.
 
-    Each bar carries its dataset's formatting, as in the other bar views: the
-    set's ``color`` (hollow, outlined in it, with ``fill=False``), ``alpha``,
+    Each bar carries its dataset's formatting: the set's ``color`` (hollow, outlined in it, with ``fill=False``), ``alpha``,
     ``edge_color`` / ``edgewidth``, and ``sig_figs`` / ``decimals`` in the
     hover. The variables are told apart by a fill pattern (the first plain)
-    and by position within each group. The legend has one entry per set —
-    clicking it hides that set's bars — and, with more than one y, one
+    and by position within each group. A y variable with a
+    ``variable_formats`` ``color`` has its bars, y-axis and legend swatch in
+    that color instead of the sets'. The legend has one entry per set, drawn
+    like a bar in the set's own color where it has one — clicking it hides
+    that set's bars — and, with more than one y, one
     patterned entry per variable.
 
     ``markers`` columns are aggregated with the same ``agg`` rule and overlaid
@@ -6531,8 +6815,7 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
     scale). Markers beyond the number of y variables fall back to the first
     axis.
 
-    A y variable's ``variable_formats`` ``color`` tints its y-axis and its
-    legend swatch's pattern; ``alpha`` multiplies the set's. Marker columns honor
+    A y variable's ``variable_formats`` ``alpha`` multiplies the set's. Marker columns honor
     ``color``/``marker``/``markersize``/``alpha``/``style`` and
     ``linestyle``/``linewidth`` (the whisker stem).
 
@@ -6598,6 +6881,15 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
     edge_default = 'white' if darkmode else 'black'
     show_vars = len(y_list) > 1
 
+    # The variable whose bar carries each set's legend entry: the first drawn
+    # in the set's own color, if any (a trace without values gets no entry).
+    entry_var = {}
+    for ds in active_ds:
+        drawn = [i for i, yi in enumerate(y_list)
+                 if any(pd.notna(stats[(gi, id(ds))][yi][0]) for gi in range(len(queries)))]
+        own = [i for i in drawn if not variable_formats.get(y_list[i], {}).get('color')]
+        entry_var[id(ds)] = (own or drawn or [0])[0]
+
     for idx_y, yi in enumerate(y_list):
         var_fmt = variable_formats.get(yi, {})
         var_color = var_fmt.get('color')
@@ -6607,16 +6899,16 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
         group_kw = dict(offsetgroup=str(idx_y), alignmentgroup='bars')
 
         # One trace per (set, variable): the set's own color, alpha, edge and
-        # hover precision; legendgroup ties a set's bars to its legend entry,
-        # which rides on its first variable's (plain) bar.
+        # hover precision; legendgroup ties a set's bars to its legend entry.
+        # A var_format color replaces the set's, as in plot_ymult.
         for ds in active_ds:
             points = [(gi, ds) for gi in range(len(queries))]
             vals = [stats[(gi, id(ds))][yi] for gi, _ in points]
-            fill_color = ds.color if ds.fill else 'rgba(0,0,0,0)'
+            bar_color = var_color or ds.color
             # On a filled bar Plotly picks a hatch color that contrasts with
-            # the fill; a hollow bar is hatched in the set's color.
+            # the fill; a hollow bar is hatched in its own color.
             pattern = (dict(shape=pattern_shape, fillmode='overlay',
-                            **({} if ds.fill else {'fgcolor': ds.color}))
+                            **({} if ds.fill else {'fgcolor': bar_color}))
                        if pattern_shape else None)
             fmt = _hover_fmt(ds.sig_figs, '.4g', ds.decimals)
             fig.add_trace(go.Bar(
@@ -6627,12 +6919,9 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
                 **group_kw,
                 legendgroup=f"group_{ds.index}",
                 legendrank=1000 + ds.index,
-                showlegend=idx_y == 0 and ds.show_legend,
+                showlegend=idx_y == entry_var[id(ds)] and ds.show_legend,
                 marker=dict(
-                    color=fill_color,
-                    line=dict(color=(ds.edge_color or edge_default) if ds.fill else ds.color,
-                              width=(ds.edgewidth if ds.fill
-                                     else _hollow_edgewidth(ds.edgewidth))),
+                    **_bar_marker(ds, bar_color, edge_default),
                     **({'pattern': pattern} if pattern else {}),
                 ),
                 opacity=(ds.alpha if ds.alpha is not None else 1.0) * var_alpha,
@@ -6645,17 +6934,17 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
             ))
 
         if show_vars:
-            # Legend-only swatch: the variable's pattern on a neutral fill,
+            # Legend-only swatch: the variable's pattern on its color or a
+            # neutral fill,
             # as a zero-height bar (Plotly lists no entry for a trace without
             # data). Same offsetgroup as its bars, so it takes no slot.
             first = x_of(all_points[:1])
             fig.add_trace(go.Bar(
                 name=yi, x=first, y=[0], yaxis=y_axis_name, **group_kw,
                 legendgroup=f"var_{yi}", legendrank=1500 + idx_y,
-                marker=dict(color='rgba(150,150,150,0.6)',
+                marker=dict(color=var_color or 'rgba(150,150,150,0.6)',
                             line=dict(color=edge_default, width=0),
-                            **({'pattern': dict(shape=pattern_shape, fillmode='overlay',
-                                                **({'fgcolor': var_color} if var_color else {}))}
+                            **({'pattern': dict(shape=pattern_shape, fillmode='overlay')}
                                if pattern_shape else {})),
                 hoverinfo='skip',
             ))
@@ -6685,6 +6974,24 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
             axis_layout.update(dict(overlaying='y', side='right', anchor='free', position=pos))
             fig.update_layout({f"yaxis{idx_y + 1}": axis_layout})
 
+    # Plotly draws each overlaying y axis's traces over the axes before it, so
+    # a glyph on any but the last would be hidden by the later variables' bars.
+    # Those go on an invisible axis on top that follows their own (matches).
+    top_axes = {}
+
+    def glyph_axis(anchor_idx):
+        base = 'y' if anchor_idx == 0 else f"y{anchor_idx + 1}"
+        if anchor_idx == len(y_list) - 1:
+            return base
+        if anchor_idx not in top_axes:
+            n = len(y_list) + len(top_axes) + 1
+            top_axes[anchor_idx] = f"y{n}"
+            fig.update_layout({f"yaxis{n}": dict(
+                overlaying='y', anchor='x', side='right', matches=base,
+                range=fig.layout[_ref_axis_key(base)].range,
+                visible=False, showgrid=False)})
+        return top_axes[anchor_idx]
+
     for m_idx, m_col in enumerate(markers_list):
         m_stats = [stats[(gi, id(ds))][m_col] for gi, ds in all_points]
         m_vals = pd.Series([v for v, _ in m_stats], dtype=float)
@@ -6694,7 +7001,7 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
         # Positional pairing: the i-th marker column anchors to the i-th y
         # variable (its axis, its bars); extras fall back to the first.
         anchor_idx = m_idx if m_idx < len(y_list) else 0
-        anchor_axis = 'y' if anchor_idx == 0 else f"y{anchor_idx + 1}"
+        anchor_axis = glyph_axis(anchor_idx)
         anchor_vals = pd.Series([stats[(gi, id(ds))][y_list[anchor_idx]][0]
                                  for gi, ds in all_points], dtype=float)
 
@@ -6761,7 +7068,7 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
     fig.update_layout(**_base_layout(
         darkmode, title, figsize,
         barmode='group',
-        xaxis=dict(domain=[0, x_domain_end], title="Dataset"),
+        xaxis=dict(domain=[0, x_domain_end], title=xlabel or "Dataset"),
         margin=dict(r=50 + (extras_count * 80)),
         legend=dict(orientation="h"),
         legend_rows=_legend_rows(legend_names, figsize[0] * 100 if figsize else None),
@@ -6772,7 +7079,8 @@ def unibar_datasets_as_x(list_of_datasets, y, agg='mean', markers=None, variable
 
 def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers', notched=False,
                          variable_formats=None,
-                         suptitle=None, darkmode=False, figsize=(12, 8), axis_limits=None, return_axes=False):
+                         suptitle=None, darkmode=False, figsize=(12, 8), axis_limits=None, return_axes=False,
+                         subplot_queries=None, xlabel=None):
     """
     Creates a single grouped box plot where the X-axis is the Dataset name,
     and the boxes are the different Y-variables, each scaled to their own Y-axis.
@@ -6780,6 +7088,10 @@ def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers'
     Each Y-variable is colored from the default palette unless a per-variable
     ``variable_formats`` override supplies a ``color`` (and/or ``alpha``); the
     override color also drives that variable's Y-axis title/tick color.
+
+    ``subplot_queries`` (a list of query strings or None) splits the x-axis
+    into one group of datasets per entry, each narrowed by its query, as in
+    ``unibar_datasets_as_x``.
     """
     active_ds = [d for d in list_of_datasets if d.select]
     if not active_ds:
@@ -6790,6 +7102,9 @@ def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers'
     axis_limits = axis_limits or {}
     variable_formats = variable_formats or {}
     color_cycle = px.colors.qualitative.Plotly
+
+    queries = list(subplot_queries) if subplot_queries else [None]
+    rows = _PanelRows()
 
     fig = go.Figure()
 
@@ -6806,15 +7121,19 @@ def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers'
         var_alpha = var_fmt.get('alpha')
 
         all_y_data = []
-        all_x_labels = []
+        all_x_labels, all_groups = [], []
 
-        for ds in active_ds:
-            if yi in ds.columns:
-                valid_data = ds[yi].dropna()
+        for query in queries:
+            for ds in active_ds:
+                df = rows.frame(ds, [yi], query)
+                if df is None or yi not in df.columns:
+                    continue
+                valid_data = df[yi].dropna()
                 if not valid_data.empty:
                     all_y_data.extend(valid_data.values)
                     label = f"{ds.index}: {ds.title}"
                     all_x_labels.extend([label] * len(valid_data))
+                    all_groups.extend([_query_label(query)] * len(valid_data))
 
         if not all_y_data:
             continue
@@ -6823,7 +7142,8 @@ def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers'
 
         box_kwargs = dict(
             name=yi,
-            x=all_x_labels,
+            # Two category levels when grouped by query.
+            x=[all_groups, all_x_labels] if subplot_queries else all_x_labels,
             y=all_y_data,
             yaxis=y_axis_name,
             offsetgroup=str(idx_y),
@@ -6855,10 +7175,11 @@ def unibox_datasets_as_x(list_of_datasets, y, boxmode='group', points='outliers'
             axis_layout.update(dict(overlaying='y', side='right', anchor='free', position=pos))
             fig.update_layout({f"yaxis{idx_y + 1}": axis_layout})
 
+    rows.check()
     fig.update_layout(**_base_layout(
         darkmode, _suptitle_text(suptitle, "Variables by Dataset"), figsize,
         boxmode=boxmode,
-        xaxis=dict(domain=[0, x_domain_end], title="Dataset"),
+        xaxis=dict(domain=[0, x_domain_end], title=xlabel or "Dataset"),
         margin=dict(r=50 + (extras_count * 80)),
         legend=dict(orientation="h"),
     ))
@@ -7568,6 +7889,61 @@ def _method_defaults_setter(method, example, note=''):
     return setter
 
 
+# ---------------------------------------------------------------------------
+# What every plot method checks before drawing
+# ---------------------------------------------------------------------------
+# The ``by`` layouts each plot method draws. 'datasets' is an alias of 'sets'.
+_BY_LAYOUTS = {
+    'plot': ('vars', 'sets', 'datasets', 'ymult', 'marginal'),
+    'plot_marginal': ('vars', 'sets', 'datasets'),
+    'bar': ('vars', 'sets', 'datasets', 'dataset_x'),
+    'box': ('vars', 'sets', 'datasets', 'dataset_x'),
+    'histogram': ('vars', 'sets', 'datasets'),
+    'contour': ('vars', 'sets', 'datasets'),
+    'polar': ('vars', 'sets', 'datasets'),
+}
+
+
+def _check_by(method, by):
+    """Raise ValueError unless ``by`` is a layout plot method ``method`` draws."""
+    if by not in _BY_LAYOUTS[method]:
+        raise ValueError(f"by must be one of {_BY_LAYOUTS[method]}, got {by!r}")
+
+
+def _plot_kwargs(by):
+    """Names ``plot``'s ``**kwargs`` reaches under layout ``by``."""
+    if by == 'ymult':
+        return {'style_by', 'legend_group_by', 'marker_interval'}
+    if by == 'marginal':
+        return (set(inspect.signature(UnichartNotebook.plot_marginal).parameters)
+                | set(inspect.signature(unimarginal).parameters)) - {'self', 'kwargs'}
+    if by in ('sets', 'datasets'):
+        return {'marker_interval'}
+    return set(inspect.signature(uniplot).parameters)
+
+
+def _single_column(method, name, value):
+    """``value`` as the one column ``method`` takes for ``name``: a one-item
+    list is unwrapped, a longer one raises ValueError."""
+    if isinstance(value, list):
+        if len(value) != 1:
+            raise ValueError(f"{method} takes a single {name} column, got {value!r}")
+        return value[0]
+    return value
+
+
+def _warn_caller(message):
+    """Warn (UserWarning) at the line outside this module that led here,
+    however many wrappers and hand-offs (``plot(by='ymult')``) are between:
+    only warnings aimed at ``__main__`` are sure to show."""
+    # Not __file__, which differs from it in a PyInstaller build.
+    here = _warn_caller.__code__.co_filename
+    level, frame = 2, sys._getframe(1)
+    while frame.f_back is not None and frame.f_code.co_filename == here:
+        level, frame = level + 1, frame.f_back
+    warnings.warn(message, UserWarning, stacklevel=level)
+
+
 class _CopyButtonFigure(go.Figure):
     """A ``go.Figure`` that shows unichart's '⧉ copy' button above itself
     whenever it is displayed: as a cell's result, through ``display(fig)``, or
@@ -7623,6 +7999,9 @@ class UnichartNotebook:
         # notebook on purpose: _FILE_READERS is class-level, so writing there
         # would leak one notebook's reader into every other in the kernel.
         self._custom_readers = {}
+        # Equations applied to every set loaded from now on, {column: function};
+        # see add_equations(default=True).
+        self._default_equations = {}
 
         # State Memory
         self.last_x = None
@@ -7695,6 +8074,7 @@ class UnichartNotebook:
         
         self.display_parms = []
         self.axis_limits = {} 
+        self.axis_units = {}   # unit(): {parameter: unit}
         self.lines = {}
         self.highlights = {}
         self._custom_legend = {}   # legend_entry(): {name: style}
@@ -8010,6 +8390,9 @@ class UnichartNotebook:
         ``df`` may be a single DataFrame or a list of DataFrames. For a list, ``combined=True``
         concatenates them into one set, while ``combined=False`` loads each DataFrame separately.
 
+        Equations stored with ``add_equations(default=...)`` are then applied to
+        the new sets.
+
         Returns the list of Datasets created.
         """
         if isinstance(df, (list, tuple)):
@@ -8085,6 +8468,10 @@ class UnichartNotebook:
                           'load_cols': set(ds._own_cols)}
             created = [ds]
             print(f"Loaded Set {ds.index}: {ds.title}")
+
+        # After load_cols is recorded, so save_session sees these columns as
+        # added since the load and embeds the set.
+        self._apply_default_equations(created)
 
         if load_cols_as_vars:
             names = {str(c): str(c) for c in df.columns if str(c).isidentifier()}
@@ -8578,7 +8965,7 @@ class UnichartNotebook:
     # a method: see _build_session).
     _SESSION_NB_ATTRS = (
         'darkmode', 'suptitle', 'footer', 'plot_title', 'x_label', 'y_label',
-        'display_parms', 'axis_limits', 'lines', 'highlights', 'legend_entries',
+        'display_parms', 'axis_limits', 'axis_units', 'lines', 'highlights', 'legend_entries',
         'parm_description_dict', 'variable_formats', 'color_map', 'marker_map',
         'figsize', 'plot_size_per_subplot',
         'grid_format', 'watermark_format',
@@ -9404,6 +9791,207 @@ class UnichartNotebook:
             if col in ds._own_cols:
                 ds._mark_source_modified()
             ds._own_cols.add(col)
+        self._reapply_all_queries()
+
+    def add_equations(self, equations, uset_slice='all', default=False):
+        """Create columns from a dictionary of functions, ``{column: function}``.
+
+        Each function is called once per set with a DataFrame of that set's own
+        rows and columns, and returns the new column (a Series, an array of the
+        same length, or a scalar). Aggregates such as ``d['P'].max()`` or
+        ``d['P'].cumsum()`` therefore stay within a set. Every row is computed,
+        including those an active query hides.
+
+        Equations may use each other's columns, in any order. A column that
+        already exists is overwritten, and equations using it see the new
+        values. (So an equation that rescales its own column,
+        ``{'T': lambda d: d['T'] * 1.8}``, rescales again if run again.)
+
+        Parameters
+        ----------
+        equations : dict
+            ``{column name: function}``.
+        uset_slice : int | str | list | Dataset | 'all'
+            The loaded sets to apply the equations to, by the usual selector.
+        default : bool | 'only'
+            ``True`` also stores the equations and applies them to every set
+            loaded from now on, whatever ``uset_slice`` is. ``'only'`` stores
+            them and leaves the loaded sets alone. Later calls add to the
+            stored equations, replacing those of the same name. See
+            :attr:`default_equations` and :meth:`clear_default_equations`.
+
+        Raises
+        ------
+        ValueError
+            An equation failed on a selected set: a column it needs is missing,
+            say, or equations depend on each other in a circle. No column is
+            written and nothing is stored.
+
+        Notes
+        -----
+        A stored equation that fails on a newly loaded set is skipped with a
+        warning, and the load goes on. Stored equations run on data read by
+        :meth:`load`, :meth:`load_df` and :meth:`load_clipboard`; Datasets
+        copied from a notebook, sets from :meth:`load_session`, and
+        :meth:`delta` / :meth:`combine_sets` results are left as they are.
+
+        Columns are calculated once, and don't follow later changes to their
+        inputs. Sessions can't store functions: ``save_session(data=True)``
+        keeps the calculated columns, but not the equations.
+
+        Examples
+        --------
+        >>> eqs = {'PR':  lambda d: d['P3'] / d['P2'],
+        ...        'PCT': lambda d: 100 * d['PR'] / d['PR'].max()}
+        >>> uc.add_equations(eqs)                  # every loaded set
+        >>> uc.add_equations(eqs, [0, 2])          # sets 0 and 2
+        >>> uc.add_equations(eqs, default=True)    # loaded and future sets
+        >>> uc.add_equations(eqs, default='only')  # future sets
+        """
+        if not isinstance(equations, Mapping):
+            raise TypeError(f"equations must be a dict of {{column: function}}, "
+                            f"got {type(equations).__name__}")
+        for name, func in equations.items():
+            if name == _SET_ID_COL:
+                raise ValueError(f"{name!r} is reserved and can't be an equation")
+            if not callable(func):
+                raise TypeError(f"equation {name!r} must be a function taking a "
+                                f"DataFrame, got {type(func).__name__}")
+        if not (isinstance(default, bool) or default == 'only'):
+            raise ValueError(f"Invalid default {default!r}: expected False, "
+                             "True or 'only'")
+
+        if default != 'only':
+            targets = self._get_uset_slice(uset_slice)
+            if not targets and (self.sets or not default):
+                print(f"Warning: add_equations: no loaded set matches "
+                      f"{uset_slice!r}, so no columns were added.")
+            results = []
+            for ds in targets:
+                columns, errors = self._solve_equations(ds, equations)
+                if errors:
+                    detail = '; '.join(f"{name!r}: {err}"
+                                       for name, err in errors.items())
+                    raise ValueError(
+                        f"add_equations failed on set {ds.index} ({ds.title}), "
+                        f"no columns were added. {detail}")
+                results.append((ds, columns))
+            self._write_equation_columns(results)
+        if default:
+            self._default_equations.update(equations)
+
+    @property
+    def default_equations(self):
+        """The equations applied to newly loaded sets, as a new dict (read-only;
+        change them with :meth:`add_equations` / :meth:`clear_default_equations`)."""
+        return dict(self._default_equations)
+
+    def clear_default_equations(self, names=None):
+        """Stop applying stored equations to newly loaded sets.
+
+        ``names`` is a column name or a list of them; by default all are
+        cleared. Columns already calculated stay.
+        """
+        if names is None:
+            self._default_equations = {}
+            return
+        for name in ([names] if isinstance(names, str) else names):
+            if self._default_equations.pop(name, None) is None:
+                print(f"Warning: no default equation named {name!r}")
+
+    def _apply_default_equations(self, datasets):
+        """Run the stored equations on just-loaded sets, warning about (rather
+        than raising for) those that fail."""
+        if not self._default_equations:
+            return
+        results, failed = [], {}
+        for ds in datasets:
+            columns, errors = self._solve_equations(ds, self._default_equations)
+            results.append((ds, columns))
+            for name, err in errors.items():
+                failed.setdefault((name, err), []).append(ds.index)
+        self._write_equation_columns(results)
+        for (name, err), idx in failed.items():
+            where = (f"set {idx[0]}" if len(idx) == 1
+                     else f"{len(idx)} sets ({idx[0]}-{idx[-1]})")
+            print(f"Warning: default equation {name!r} skipped for {where}: {err}")
+
+    def _solve_equations(self, ds, equations):
+        """Evaluate ``equations`` on one set without writing anything.
+
+        Returns ``(columns, errors)``: ``{name: Series}`` and
+        ``{name: message}``. Order is found by trying: columns still to be
+        calculated are hidden from the frame, so an equation that needs one
+        fails and is tried again once others have succeeded.
+        """
+        original = self._combined_df.iloc[self._set_positions(ds._set_id),
+                                          ds._own_col_positions()]
+        ready = original.drop(columns=[n for n in equations if n in original.columns])
+        pending, columns, errors = dict(equations), {}, {}
+        while pending:
+            progress = False
+            for name, func in list(pending.items()):
+                # A fresh frame each time, so a function that adds helper
+                # columns to its argument doesn't leak them into the next one.
+                frame = ready.copy()
+                if name in original.columns:
+                    frame[name] = original[name]     # it may rescale itself
+                try:
+                    col = self._equation_column(func(frame), original.index)
+                except Exception as exc:                      # noqa: BLE001
+                    errors[name] = f"{type(exc).__name__}: {exc}"
+                    continue
+                ready[name] = col
+                columns[name] = col
+                errors.pop(name, None)
+                del pending[name]
+                progress = True
+            if not progress:
+                break
+        return columns, errors
+
+    @staticmethod
+    def _equation_column(value, index):
+        """An equation's result as a Series on ``index`` (a Series aligns by
+        label, an array must match in length, a scalar is repeated)."""
+        if isinstance(value, pd.Series):
+            return value.reindex(index)
+        if isinstance(value, pd.DataFrame):
+            raise ValueError("returned a DataFrame, expected one column")
+        if pd.api.types.is_list_like(value) and len(value) != len(index):
+            raise ValueError(f"returned {len(value)} values for {len(index)} rows")
+        return pd.Series(value, index=index)
+
+    def _write_equation_columns(self, results):
+        """Write ``[(ds, {name: Series}), ...]`` into the combined frame, one
+        whole column at a time however many sets there are."""
+        by_name = {}
+        for ds, columns in results:
+            for name, col in columns.items():
+                by_name.setdefault(name, []).append((ds, col))
+        if not by_name:
+            return
+        self._reconcile_columns()
+        cdf = self._combined_df
+        for name, written in by_name.items():
+            parts = [col for _, col in written]
+            if name in cdf.columns:
+                targets = np.concatenate(
+                    [self._set_positions(ds._set_id) for ds, _ in written])
+                others = np.ones(len(cdf), dtype=bool)
+                others[targets] = False
+                parts.append(cdf[name][others].dropna())
+            parts = [part for part in parts if len(part)]
+            # Built whole rather than assigned through a mask, so the column
+            # takes the dtype of its values (a masked write can't widen it).
+            cdf[name] = (pd.concat(parts).reindex(cdf.index) if parts
+                         else np.nan)
+            for ds, _ in written:
+                if name in ds._own_cols:
+                    ds._mark_source_modified()
+                ds._own_cols.add(name)
+        self._combined_df = _consolidated(cdf)
+        self._snapshot_columns()
         self._reapply_all_queries()
 
     def set_color_palette(self, palette, uset_slice='all'):
@@ -10433,13 +11021,14 @@ class UnichartNotebook:
 
     # Scope names reset_format understands, plus forgiving aliases.
     _RESET_SCOPES = ('sets', 'vars', 'lines', 'highlights', 'legend_entries',
-                     'scales', 'fonts', 'plot_size', 'grid', 'watermark',
-                     'defaults')
+                     'scales', 'units', 'fonts', 'plot_size', 'grid',
+                     'watermark', 'defaults')
     _RESET_ALIASES = {'set': 'sets', 'var': 'vars', 'variable': 'vars',
                       'variables': 'vars', 'line': 'lines',
                       'highlight': 'highlights', 'scale': 'scales',
                       'legend_entry': 'legend_entries',
                       'limits': 'scales', 'axis_limits': 'scales',
+                      'unit': 'units', 'axis_units': 'units',
                       'font': 'fonts', 'font_sizes': 'fonts',
                       'plotsize': 'plot_size', 'default': 'defaults',
                       'grids': 'grid', 'gridlines': 'grid',
@@ -10450,8 +11039,8 @@ class UnichartNotebook:
     # formatting shouldn't silently discard the user's chosen defaults;
     # ask for it by name or with 'all'.
     _RESET_DEFAULT_SWEEP = ('sets', 'vars', 'lines', 'highlights',
-                            'legend_entries', 'scales', 'fonts', 'plot_size',
-                            'grid', 'watermark')
+                            'legend_entries', 'scales', 'units', 'fonts',
+                            'plot_size', 'grid', 'watermark')
 
     def _reset_set_attrs(self, ds, attrs=None):
         """Restore per-dataset formatting attribute(s) to the current defaults:
@@ -10560,7 +11149,7 @@ class UnichartNotebook:
 
         Call with no arguments to reset every piece of *applied* formatting
         (dataset styles, variable overrides, lines, highlights, axis limits,
-        font sizes, pinned plot size, gridline formatting, watermark). Pass
+        axis units, font sizes, pinned plot size, gridline formatting, watermark). Pass
         scope names
         to reset only those.
         The *defaults themselves* (``set_default_format`` state, figsize,
@@ -10574,7 +11163,7 @@ class UnichartNotebook:
         *what : scope name(s) and/or dataset selector(s)
             Scope names: 'sets', 'vars', 'lines', 'highlights',
             'legend_entries' (the :meth:`legend_entry` entries), 'scales',
-            'fonts', 'plot_size', 'grid', 'watermark', 'defaults', or 'all'
+            'units', 'fonts', 'plot_size', 'grid', 'watermark', 'defaults', or 'all'
             (everything, defaults included). Common aliases work too ('scale', 'variables',
             'gridlines', ...).
             A non-string positional (int, list, Dataset) is a dataset
@@ -10672,7 +11261,8 @@ class UnichartNotebook:
                                     ('highlights', self.highlights, "highlights"),
                                     ('legend_entries', self._custom_legend,
                                      "legend entries"),
-                                    ('scales', self.axis_limits, "axis limits")):
+                                    ('scales', self.axis_limits, "axis limits"),
+                                    ('units', self.axis_units, "axis units")):
             if scope not in active:
                 continue
             if scope in targeted:
@@ -10779,23 +11369,47 @@ class UnichartNotebook:
         return overlays, anchors
 
     @staticmethod
-    def _check_bar_columns(active_sets, columns, what='selected dataset'):
+    def _missing_inputs(method, **columns):
+        """Whether a plot call has no value for one of its required
+        ``columns`` (none passed, none remembered); says which."""
+        missing = [name for name, val in columns.items() if val is None or val == []]
+        if missing:
+            print(f"Error: {method}() needs {' and '.join(missing)} (none given and none "
+                  "remembered from a previous plotting call).")
+        return bool(missing)
+
+    def _active_sets(self):
+        """The selected datasets; says so when there are none."""
+        active = [d for d in self.sets if d.select]
+        if not active:
+            print("No datasets selected.")
+        return active
+
+    @staticmethod
+    def _check_columns(active_sets, columns, what='selected dataset', any_case=()):
         """Fail loudly on a column no selected dataset has, warn on one only some
-        have. Bar charts tolerate heterogeneous datasets (a column is drawn where
+        have. Plots tolerate heterogeneous datasets (a column is drawn where
         present), but a column absent everywhere would otherwise yield a blank
         panel or a bare pandas KeyError with no hint of which name was wrong.
-        ``what`` names the sets in the error ('overlay set' for overlay_sets)."""
+        ``what`` names the sets in the error ('overlay set' for overlay_sets);
+        columns in ``any_case`` match whatever their case, as ``plot`` matches
+        its x."""
+        # Read once per set: ``columns`` is rebuilt on each access, which adds up
+        # over many wide sets.
+        names = [(d, frozenset(d.columns)) for d in active_sets]
         for col in dict.fromkeys(c for c in columns if c is not None):
-            lacking = [f"{d.index}: {d.title}" for d in active_sets if col not in d.columns]
+            lacking = [d for d, have in names if col not in have]
+            if lacking and col in any_case:
+                upper = str(col).upper()
+                lacking = [d for d, have in names if col not in have
+                           and all(str(c).upper() != upper for c in have)]
+            lacking = [f"{d.index}: {d.title}" for d in lacking]
             if len(lacking) == len(active_sets):
                 raise ValueError(f"Column {col!r} not found in any {what} "
                                  f"({', '.join(lacking)}).")
             if lacking:
-                # stacklevel 4: past bar and its _uses_method_defaults
-                # wrapper, to the caller's line.
-                warnings.warn(f"Column {col!r} is missing from dataset(s) "
-                              f"{', '.join(lacking)}; drawn only where present.",
-                              UserWarning, stacklevel=4)
+                _warn_caller(f"Column {col!r} is missing from dataset(s) "
+                             f"{', '.join(lacking)}; drawn only where present.")
 
     def _resolve_grid(self, ncols, nrows):
         """Apply the standing ncols/nrows default only when neither was passed,
@@ -12565,6 +13179,82 @@ class UnichartNotebook:
                 else:
                     raise ValueError(f"Invalid range for {col}. Must be a tuple (min, max).")
 
+    def unit(self, column, unit=_UNSET):
+        """
+        Show a unit, such as ``'%'``, on the tick labels of a parameter's axes.
+
+        It applies to every later plot with ``column`` on an axis (or on a
+        colorbar), until reset. The unit is only a label: the numbers aren't
+        converted, so a 0-1 fraction still reads ``0.5%``.
+
+        Parameters
+        ----------
+        column : str | list | dict
+            A parameter name, a list of names that all get ``unit``, or a dict
+            of parameter -> unit (given without ``unit``).
+        unit : str
+            The unit. ``'%'`` follows the number directly (``50%``), others
+            after a space (``50 rpm``). ``'reset'`` (alias ``'clear'``, or
+            None) removes it; with ``column='all'``, every unit (also
+            ``reset_format('units')``).
+
+        Notes
+        -----
+        An axis that several parameters share shows a unit only when they all
+        have the same one. On polar plots the unit goes on the radius, not the
+        angle. The units set are in ``uc.axis_units``.
+
+        Examples
+        --------
+        uc.unit('efficiency', '%')
+        uc.unit(['efficiency', 'load'], '%')
+        uc.unit({'efficiency': '%', 'speed': 'rpm'})
+        uc.unit('efficiency', 'reset')
+        """
+        if isinstance(column, dict):
+            if unit is not _UNSET:
+                raise TypeError("unit() takes no unit with a dict: the dict's values "
+                                "are the units, e.g. unit({'efficiency': '%'})")
+            wanted = dict(column)
+        elif unit is _UNSET:
+            raise TypeError("unit() needs a unit, e.g. unit('efficiency', '%')")
+        else:
+            wanted = dict.fromkeys(self._var_names(column), unit)
+
+        # Checked before any is applied, so a bad one changes nothing.
+        for col, val in wanted.items():
+            if val is not None and not (isinstance(val, str) and val.strip()):
+                raise ValueError(f"Invalid unit for {col}. Must be text such as '%', "
+                                 f"or 'reset' to clear it; got {val!r}.")
+        for col, val in wanted.items():
+            if val is not None and val not in ('clear', 'reset'):
+                self.axis_units[col] = val
+                print(f"Unit set for '{col}': {val}")
+            elif col == 'all':
+                self.axis_units.clear()
+                print("All axis units cleared.")
+            elif self.axis_units.pop(col, None) is not None:
+                print(f"Unit cleared for '{col}'.")
+
+    def _apply_units(self, fig, axis_params, shared):
+        """Put the :meth:`unit` units on a finished figure's tick labels, from
+        its axis -> parameter maps (``_AXIS_PARAMS_ATTR``,
+        ``_AXIS_SHARED_ATTR``). Colorbars are titled by their parameter."""
+        if fig is None or not self.axis_units:
+            return fig
+        on_axis = {**{k: [p] for k, p in (axis_params or {}).items()}, **(shared or {})}
+        for key, params in on_axis.items():
+            units = {self.axis_units.get(p) for p in params}
+            unit = units.pop() if len(units) == 1 else None
+            if unit:
+                ax = fig.layout[key]
+                (ax.radialaxis if key.startswith('polar') else ax).ticksuffix = _unit_suffix(unit)
+        for cb in self._colorbars(fig):
+            unit = self.axis_units.get(cb.title.text)
+            if unit:
+                cb.ticksuffix = _unit_suffix(unit)
+        return fig
+
     def get_scales(self, column=None):
         """Return the axis limits set with :meth:`scale`, as a dict of
         parameter -> ``(lo, hi)``.
@@ -13724,6 +14414,27 @@ class UnichartNotebook:
         fig.add_annotation(**ann)
         return fig
 
+    @staticmethod
+    def _colorbars(fig):
+        """The colorbars ``fig`` draws, on its traces and its coloraxes."""
+        colorbars = []
+        for trace in fig.data:
+            cb = getattr(trace, 'colorbar', None)
+            marker = getattr(trace, 'marker', None)
+            if cb is None and marker is not None and getattr(marker, 'showscale', None):
+                cb = marker.colorbar           # a polar contour field's colorbar
+            if cb is not None:
+                colorbars.append(cb)
+        # A numeric hue's colorbar belongs to its layout coloraxis
+        # (_apply_hue_coloraxes), not to any trace. Only the coloraxes a
+        # trace draws with: the layout always lists a bare 'coloraxis'.
+        used = {ca for tr in fig.data
+                for ca in (getattr(tr, 'coloraxis', None),
+                           getattr(getattr(tr, 'marker', None), 'coloraxis', None))
+                if ca}
+        colorbars += [fig.layout[ca].colorbar for ca in sorted(used)]
+        return colorbars
+
     def _apply_fonts(self, fig):
         """Apply the resolved font sizes (user settings over plot-style
         defaults — see :meth:`_font_size`) to a Plotly figure."""
@@ -13787,23 +14498,7 @@ class UnichartNotebook:
 
         cb_size = self._font_size('colorbar_size')
         if cb_size is not None:
-            colorbars = []
-            for trace in fig.data:
-                cb = getattr(trace, 'colorbar', None)
-                marker = getattr(trace, 'marker', None)
-                if cb is None and marker is not None and getattr(marker, 'showscale', None):
-                    cb = marker.colorbar           # a polar contour field's colorbar
-                if cb is not None:
-                    colorbars.append(cb)
-            # A numeric hue's colorbar belongs to its layout coloraxis
-            # (_apply_hue_coloraxes), not to any trace. Only the coloraxes a
-            # trace draws with: the layout always lists a bare 'coloraxis'.
-            used = {ca for tr in fig.data
-                    for ca in (getattr(tr, 'coloraxis', None),
-                               getattr(getattr(tr, 'marker', None), 'coloraxis', None))
-                    if ca}
-            colorbars += [fig.layout[ca].colorbar for ca in sorted(used)]
-            for cb in colorbars:
+            for cb in self._colorbars(fig):
                 cb.tickfont = dict(size=cb_size)
                 if cb.title is not None:
                     try:
@@ -13932,10 +14627,13 @@ class UnichartNotebook:
         carried onto the figure that comes out, in case a step copies it.
         """
         axis_params = getattr(fig, _AXIS_PARAMS_ATTR, None)
+        shared = getattr(fig, _AXIS_SHARED_ATTR, None)
         fig = self._apply_style(fig)
         fig = self._apply_grid(fig)
         entries = self._add_legend_entries(fig)
         fig = self._apply_fonts(fig)
+        # Before the right-hand axes are spaced by the width of their labels.
+        fig = self._apply_units(fig, axis_params, shared)
         fig = self._layout_right_yaxes(fig)
         fig = self._apply_footer(fig, footer)
         fig = self._apply_watermark(fig)
@@ -14315,21 +15013,28 @@ class UnichartNotebook:
     # Main Plot Function
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def plot(self, x=None, y=None, by='vars', figsize=None, ncols=None, nrows=None,
-                subplot_titles=None, suptitle=None, footer=None, suppress_legends=None,
-                legend=None, hspace=None, vspace=None, subplot_sets=None,
-                subplot_queries=None, subplot_scales=None, labels='all', **kwargs):
+    def plot(self, x=None, y=None, *, by='vars', subplot_sets=None, subplot_queries=None,
+             subplot_scales=None, labels='all', subplot_titles=None, suptitle=None,
+             footer=None, figsize=None, ncols=None, nrows=None, hspace=None, vspace=None,
+             legend=None, suppress_legends=None, **kwargs):
         """
         Main plotting wrapper.
 
         Parameters:
         -----------
+        x, y : str or list of str
+            Columns to plot; lists pair up, a single one is shared.
+            ``by='sets'`` and ``'ymult'`` take a single x. Left out, they fall
+            back to the previous plotting call's.
         by : str, optional
             'vars'    (default) - Subplot per Y variable.
             'sets' / 'datasets' - Subplot per Dataset.
             'ymult'           - Single plot, multiple Y axes (delegates to plot_ymult).
             'marginal'        - Scatter with marginal distribution strips
                                 (delegates to plot_marginal).
+            Any other value raises ``ValueError``.
+        subplot_titles : list of str, optional
+            Titles of the ``by='vars'`` or ``'marginal'`` subplots.
         subplot_sets : list, optional
             The datasets each subplot draws, in subplot order like
             ``subplot_titles``: one entry per subplot, each anything
@@ -14357,7 +15062,8 @@ class UnichartNotebook:
                 uc.plot('time', 'T', subplot_queries=['phase == "climb"',
                                                       'phase == "cruise"'])
 
-            For ``by='vars'`` only, like ``subplot_sets``.
+            For ``by='vars'`` and ``'marginal'`` (see :meth:`plot_marginal`);
+            other ``by`` values ignore it with a warning.
         subplot_scales : list, optional
             Axis ranges for each subplot, in subplot order, overriding
             :meth:`scale` there: one entry per subplot, each ``None`` (the
@@ -14403,6 +15109,9 @@ class UnichartNotebook:
             Figure title (default: the notebook's ``suptitle``, else one made
             from the columns). ``False`` draws none and gives its room to the
             plot; ``uc.suptitle = False`` does that for every plot.
+        footer, figsize, ncols, nrows, suppress_legends : optional
+            Text under the plot, size in inches, grid shape, and whether the
+            traces start hidden (shown in the legend only).
         hspace, vspace : number or str, optional
             Gap between subplot columns / rows: pixels if 1 or more (``60``,
             ``'60px'``), a fraction of the plot area if below 1. Defaults to
@@ -14415,9 +15124,16 @@ class UnichartNotebook:
             other starting from the second, ``'10:-10:5'`` = a slice, a list
             = those point numbers. Overrides :meth:`marker_interval` for this call
             (``1`` brings every marker back). Works with every ``by``.
+
+        Remaining keyword arguments go to the layout ``by`` picks: ``uniplot``'s
+        (``color=``, ``hue=``, ...) for 'vars', :meth:`plot_marginal`'s for
+        'marginal', ``style_by=`` / ``legend_group_by=`` for 'ymult'. One the
+        layout doesn't use is ignored with a warning; an unknown one raises
+        ``TypeError``.
         """
         if figsize is None: figsize = self.figsize
-        legend = self._apply_default('legend', legend, 'above')
+        _check_by('plot', by)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
         if kwargs.get('marker_interval') is not None:
             # Stored form before the call is recorded: a (start, N) tuple would
@@ -14437,24 +15153,43 @@ class UnichartNotebook:
                     ('subplot_sets', subplot_sets, "picks the sets of"),
                     ('subplot_queries', subplot_queries, "queries the rows of"),
                     ('subplot_scales', subplot_scales, "sets the axis ranges of")):
-                if value:
+                if value and not (by == 'marginal' and name == 'subplot_queries'):
                     # stacklevel 3: past the _uses_method_defaults wrapper, to
                     # the caller's line.
                     warnings.warn(f"plot() ignores {name} with by={by!r}: it "
                                   f"{what} each by='vars' subplot.", UserWarning,
                                   stacklevel=3)
-            subplot_sets = subplot_queries = subplot_scales = None
+            subplot_sets = subplot_scales = None
+            if by != 'marginal':
+                subplot_queries = None
+        # **kwargs: a name no layout takes is a mistake, one this layout
+        # doesn't is ignored aloud, like the named arguments it can't use.
+        used = _plot_kwargs(by)
+        for name in kwargs:
+            if not any(name in _plot_kwargs(b) for b in _BY_LAYOUTS['plot']):
+                raise TypeError(f"plot() got an unexpected keyword argument {name!r}")
+        ignored = [k for k, v in kwargs.items() if k not in used and v is not None]
+        named = {'subplot_titles': subplot_titles, 'ncols': ncols, 'nrows': nrows,
+                 'hspace': hspace, 'vspace': vspace}
+        ignored += [k for k in {'ymult': tuple(named), 'sets': ('subplot_titles',),
+                                'datasets': ('subplot_titles',)}.get(by, ())
+                    if named[k] is not None]
+        if ignored:
+            hint = ("; its colors are per variable: use var_format(<variable>, color=...)"
+                    if by in ('sets', 'datasets') and 'color' in ignored else "")
+            _warn_caller(f"plot(by={by!r}) ignores {', '.join(ignored)}{hint}.")
+        kwargs = {k: v for k, v in kwargs.items() if k in used}
 
         # Delegate to the multi-y wrapper if requested
         if by == 'ymult':
             return self.plot_ymult(x=x, y=y, suptitle=suptitle,
-                                     figsize=figsize, legend=legend,
+                                     footer=footer, figsize=figsize, legend=legend,
                                      suppress_legends=suppress_legends,
-                                     style_by=kwargs.pop('style_by', None),
-                                     marker_interval=kwargs.pop('marker_interval', None))
+                                     **kwargs)
 
         if by == 'marginal':
             return self.plot_marginal(x=x, y=y, figsize=figsize, ncols=ncols, nrows=nrows,
+                                      subplot_queries=subplot_queries,
                                       subplot_titles=subplot_titles, suptitle=suptitle,
                                       footer=footer, legend=legend,
                                       suppress_legends=suppress_legends,
@@ -14468,9 +15203,17 @@ class UnichartNotebook:
         self.last_y = y
         self._record_plot_call('plot', locals())
 
+        if self._missing_inputs('plot', x=x, y=y): return None
+        if by in ('sets', 'datasets'):
+            x = _single_column("plot(by='sets')", 'x', x)
+
         ncols, nrows = self._resolve_grid(ncols, nrows)
 
         if by == 'sets' or by == 'datasets':
+            active_sets = self._active_sets()
+            if not active_sets: return None
+            self._check_columns(active_sets, [x] + (y if isinstance(y, list) else [y]),
+                                any_case=(x,))
             fig = uniplot_per_dataset(
                 list_of_datasets=self.sets,
                 x=x,
@@ -14488,6 +15231,7 @@ class UnichartNotebook:
                 marker_interval=kwargs.get('marker_interval'),
                 variable_formats=self.variable_formats,
                 labels=labels,
+                xlabel=self.x_label, ylabel=self.y_label,
                 **self._spacing_kwargs(hspace, vspace),
             )
             mode = 'sets'
@@ -14500,6 +15244,22 @@ class UnichartNotebook:
                 if subplot_titles is None:
                     subplot_titles = self._subplot_panel_titles(
                         _xy_pairs(x, y), panel_sets, subplot_queries)
+            pairs = _xy_pairs(x, y)
+            if panel_sets is None:
+                active_sets = self._active_sets()
+                if not active_sets: return None
+                self._check_columns(active_sets, [c for pair in pairs for c in pair],
+                                    any_case=[xi for xi, _ in pairs])
+            else:
+                # Each column against the sets whose subplots show it.
+                drawn = {}
+                for pair, sets in zip(pairs, panel_sets):
+                    for col in pair:
+                        drawn.setdefault(col, {}).update({id(d): d for d in sets})
+                for col, sets in drawn.items():
+                    if sets:
+                        self._check_columns(list(sets.values()), [col], what='set of its subplots',
+                                            any_case=[xi for xi, _ in pairs])
             plot_args = {
                 'list_of_datasets': self.sets,
                 'x': x,
@@ -14614,11 +15374,12 @@ class UnichartNotebook:
 
     @staticmethod
     def _subplot_panel_titles(pairs, panel_sets, subplot_queries):
-        """Titles for ``plot``'s subplots when the same variable fills several
-        of them: each named by its sets and its query, as given — or None when
-        every pair is distinct, or nothing tells the repeats apart (subplots
-        differing only in ``subplot_scales`` show it on their axes)."""
-        if len(set(pairs)) == len(pairs):
+        """Titles for ``plot``'s and ``bar``'s subplots when some are queried or
+        the same variable fills several of them: each named by its sets and its
+        query, as given, else its y — or None when every pair is distinct and
+        unqueried, or nothing tells the repeats apart (subplots differing only
+        in ``subplot_scales`` show it on their axes)."""
+        if len(set(pairs)) == len(pairs) and not any(subplot_queries or ()):
             return None
         titles = []
         for i, (_, yi) in enumerate(pairs):
@@ -14636,9 +15397,9 @@ class UnichartNotebook:
     # Multi-Y plot wrapper
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def plot_ymult(self, x=None, y=None, suptitle=None, footer=None, figsize=None,
-                     legend=None, legend_group_by='sets', suppress_legends=None,
-                     style_by=None, marker_interval=None):
+    def plot_ymult(self, x=None, y=None, *, style_by=None, legend_group_by='sets',
+                   marker_interval=None, suptitle=None, footer=None, figsize=None,
+                   legend=None, suppress_legends=None):
         """
         Single plot, multiple Y-axes. All selected datasets overlay on the same x-axis.
         Applies all notebook-level formatting: axis_limits, variable_formats, lines, highlights.
@@ -14667,6 +15428,12 @@ class UnichartNotebook:
         if y is None: y = self.last_y
         self.last_x, self.last_y = x, y
         self._record_plot_call('plot_ymult', locals())
+
+        if self._missing_inputs('plot_ymult', x=x, y=y): return None
+        x = _single_column('plot_ymult()', 'x', x)
+        active_sets = self._active_sets()
+        if not active_sets: return None
+        self._check_columns(active_sets, [x] + (y if isinstance(y, list) else [y]))
 
         y_list = y if isinstance(y, list) else [y]
 
@@ -14763,19 +15530,67 @@ class UnichartNotebook:
         """Open the explorer GUI on this notebook — build plots on the fly.
 
         Where :meth:`dashboard` renders a board you specified in code, this
-        opens an empty one you fill in the browser: load more data from the
-        header's data bar, hit "+ add panel", and point each panel at whatever
-        columns you want. Datasets loaded in the GUI stay on this notebook
-        afterward; panel renders leave its state untouched.
+        opens a workspace you drive by typing: a sidebar with a drop zone and
+        the loaded sets and parameters, a chart pane showing the latest figure,
+        and a Python terminal where this notebook's methods are bare names
+        (``plot(x='time', y='temp')``) and ``uc`` is the notebook itself. What
+        you load, select or restyle there stays on this notebook afterward.
 
         From a kernel the board has no close button: it would have to end the
         process, and here that process is the kernel. Standalone — the
         ``unichart`` command, or a script — it does, and so does ``exit()`` in
         the terminal pane.
 
+        Parameters
+        ----------
+        data : str, DataFrame or list, optional
+            Loaded onto this notebook before the board opens, as with ``load``.
+        sessions : str, Path or list, optional
+            Saved session file(s) to restore at startup, after ``data``.
+        panels : list of dict, optional
+            Plots to draw at startup: ``method`` (default 'plot'), ``x``, ``y``,
+            ``z``, and ``kwargs`` for that method's other arguments. Each runs
+            as a command in the terminal pane; the last one stays on the chart.
+        jupyter_mode : str, optional
+            Where the board opens from a kernel: 'inline' (default) below the
+            cell, 'tab' in a new browser tab, or 'external' to only print a
+            link.
+        jupyter_height : int, optional
+            Height in px of the inline board (default 860).
+        app_window : bool, optional
+            True opens a standalone desktop window instead (needs Chrome,
+            Chromium, Brave or Edge; otherwise an ordinary tab).
+        open_browser : bool, optional
+            False serves the board without opening a browser. Applies to
+            ``app_window`` and outside Jupyter.
+        dark : bool, optional
+            Plot theme to use after restoring ``sessions``, overriding the one
+            they were saved in. Without ``sessions`` it has no effect: the board
+            switches this notebook to dark mode, and ``toggle_darkmode(False)``
+            switches it back.
+        cheat_sheet : bool, optional
+            Show the sidebar's example datasets and cheat sheet. By default
+            only when this notebook has no datasets yet.
+        title : str, optional
+            Name shown in the top bar and the page title.
+        port : int, optional
+            Preferred port (default 8050); a free one is used if it is taken.
+
+        Any other keyword goes to ``Dash.run``.
+
+        Examples
+        --------
+        >>> uc.explore()                              # inline in Jupyter
+        >>> uc.explore(data='runs.csv')               # load a file first
+        >>> uc.explore(jupyter_mode='tab')            # in a new browser tab
+        >>> uc.explore(app_window=True)               # in its own window
+        >>> uc.explore(sessions='session.json')       # pick up a saved session
+        >>> uc.explore(panels=[{'method': 'plot', 'x': 'time', 'y': 'temp',
+        ...                     'kwargs': {'by': 'sets'}}])
+
         Thin wrapper around :func:`unichart.dashboard.explore`; imported lazily
         so Dash only loads when a board is actually built — not for the rest of the
-        toolkit. See that function for the keyword options.
+        toolkit.
         """
         from .dashboard import explore as _explore
         return _explore(self, **kwargs)
@@ -14799,12 +15614,12 @@ class UnichartNotebook:
     # Marginal distribution plot wrapper
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def plot_marginal(self, x=None, y=None, by='vars', marginal=None, marginal_x=None,
+    def plot_marginal(self, x=None, y=None, *, by='vars', marginal=None, marginal_x=None,
                       marginal_y=None, marginal_size=None, nbins=None, bin_size=None,
                       bin_start=None, bin_end=None, histnorm=None, alpha=None, color=None,
-                      subplot_titles=None, suptitle=None, footer=None, figsize=None,
-                      ncols=None, nrows=None, legend=None, suppress_legends=None,
-                      hspace=None, vspace=None, **kwargs):
+                      subplot_queries=None, subplot_titles=None, suptitle=None, footer=None, figsize=None,
+                      ncols=None, nrows=None, hspace=None, vspace=None, legend=None,
+                      suppress_legends=None, **kwargs):
         """Scatter of ``y`` against ``x`` with marginal distribution plots: the
         distribution of ``x`` in a strip above the plot and of ``y`` in a strip
         to its right, each sharing the main panel's axis.
@@ -14836,6 +15651,18 @@ class UnichartNotebook:
             dataset's own alpha.
         color : str, optional
             One color for every dataset (scatter and strips).
+        subplot_queries : list, optional
+            A query for each subplot's rows, as :meth:`plot` takes it: one entry
+            per subplot, each a query string like :meth:`query` takes, or
+            ``None``. It applies on top of each set's own :meth:`query`. A set
+            that can't evaluate one (a column it lacks) sits that subplot out; a
+            query no set can evaluate raises. The strips
+            show the same rows as the main panel, and histogram strips of a
+            column share their bins. With a single ``x`` / ``y`` pair, each entry
+            gets its own block of it, titled by its query.
+
+            With ``by='sets'``, one entry per dataset's subplot; a lone dataset
+            gets a subplot per entry.
         legend : str, optional
             'above' (default), 'right' or 'off', as in ``plot``.
         hspace, vspace : number or str, optional
@@ -14846,10 +15673,14 @@ class UnichartNotebook:
         ``marker_interval=``, ``display_parms=``) pass through to ``unimarginal``.
         """
         if figsize is None: figsize = self.figsize
+        _check_by('plot_marginal', by)
+        per_set = by in ('sets', 'datasets')
         if kwargs.get('marker_interval') is not None:
             # Stored form before the call is recorded, as in plot.
             kwargs['marker_interval'] = _check_marker_interval(kwargs['marker_interval'])
-        legend = self._apply_default('legend', legend, 'above')
+        # Stored form before the call is recorded, as in plot().
+        subplot_queries = _check_subplot_queries(subplot_queries)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
         histnorm = self._apply_default('histnorm', histnorm, '')
         alpha = self._apply_default('alpha', alpha, 0.7)
@@ -14864,10 +15695,24 @@ class UnichartNotebook:
         self.last_y = y
         self._record_plot_call('plot_marginal', locals())
 
+        if self._missing_inputs('plot_marginal', x=x, y=y): return None
+        if per_set:
+            x = _single_column("plot_marginal(by='sets')", 'x', x)
+            y = _single_column("plot_marginal(by='sets')", 'y', y)
+            if subplot_titles is not None:
+                _warn_caller("plot_marginal(by='sets') ignores subplot_titles: each "
+                             "subplot is titled by its dataset.")
+        active_sets = self._active_sets()
+        if not active_sets: return None
+        self._check_columns(active_sets, [c for pair in _xy_pairs(x, y) for c in pair])
+
         ncols, nrows = self._resolve_grid(ncols, nrows)
 
+        if subplot_queries and not per_set:
+            x, y, _ = self._subplot_panels(x, y, None, subplot_queries, None)
+
         common = dict(
-            list_of_datasets=self.sets, x=x, y=y,
+            list_of_datasets=self.sets, x=x, y=y, subplot_queries=subplot_queries,
             marginal=marginal, marginal_x=marginal_x, marginal_y=marginal_y,
             marginal_size=marginal_size, nbins=nbins, bin_size=bin_size,
             bin_start=bin_start, bin_end=bin_end, histnorm=histnorm, alpha=alpha,
@@ -14880,11 +15725,9 @@ class UnichartNotebook:
         )
         common.update(kwargs)
 
-        if by in ['sets', 'datasets']:
+        if per_set:
             fig = unimarginal_per_dataset(**common)
-            x1 = x[0] if isinstance(x, list) else x
-            y1 = y[0] if isinstance(y, list) else y
-            pairs = [(x1, y1)] * len([d for d in self.sets if d.select])
+            pairs = [(x, y)] * len(_set_query_panels(active_sets, subplot_queries))
         else:
             fig = unimarginal(subplot_titles=subplot_titles, **common)
             pairs = _xy_pairs(x, y)
@@ -14918,9 +15761,10 @@ class UnichartNotebook:
     # The bar Command
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def bar(self, x=None, y=None, markers=None, by='vars', barmode=None, agg=None,
-            color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-            hspace=None, vspace=None, overlay_sets=None, subplot_queries=None, legend=None):
+    def bar(self, x=None, y=None, *, by='vars', markers=None, barmode=None, agg=None,
+            overlay_sets=None, color=None, subplot_queries=None, subplot_titles=None,
+            suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, hspace=None,
+            vspace=None, legend=None, suppress_legends=None):
         """
         Bar chart: one bar per (dataset, ``x`` category), whose height is the
         ``agg`` of ``y`` over the rows in that category.
@@ -14937,13 +15781,18 @@ class UnichartNotebook:
             marker symbol, a tick or a whisker (the ``style`` key of
             ``var_format``). See "Overlay columns" below.
         by : {'vars', 'sets', 'dataset_x'}
-            'vars'      (default) one subplot per y column, bars colored by dataset.
+            'vars'      (default) one subplot per y column, bars colored by
+                        dataset, hollow for a set with ``fill`` off, and
+                        outlined once its ``edge_color``/``edgewidth`` is
+                        changed.
             'sets'      one subplot per dataset, bars colored by variable
                         ('datasets' is accepted as an alias).
             'dataset_x' one plot whose categories are the datasets, one bar and
                         one y-axis per variable. Each bar takes its set's
                         formatting (``color``, ``fill``, ``alpha``,
-                        ``edge_color``/``edgewidth``, ``sig_figs``/``decimals``);
+                        ``edge_color``/``edgewidth``, ``sig_figs``/``decimals``),
+                        except that a variable's ``var_format`` ``color``
+                        replaces the sets' on its bars and axis;
                         the variables are told apart by a fill pattern (the
                         first plain), shown in the legend beside the sets.
             Any other value raises ``ValueError``.
@@ -14969,6 +15818,9 @@ class UnichartNotebook:
             Legend placement, as in ``plot`` (default 'above', or the
             ``set_default_format(legend=)`` default). 'off' hides it and
             gives its room to the plot.
+        subplot_titles : list of str, optional
+            Titles of the ``by='vars'`` subplots. The other layouts title
+            theirs themselves and ignore it with a warning.
         overlay_sets : int, list, str, 'all', Dataset or dict, optional
             Dataset(s), by the usual selector, drawn as markers instead of
             bars, to compare the same ``y`` across sets; or a dict
@@ -15085,9 +15937,7 @@ class UnichartNotebook:
         """
         if figsize is None: figsize = self.figsize
 
-        valid_by = ('vars', 'sets', 'datasets', 'dataset_x')
-        if by not in valid_by:
-            raise ValueError(f"by must be one of {valid_by}, got {by!r}")
+        _check_by('bar', by)
 
         # Arguments that the chosen view cannot honor: say so instead of
         # silently dropping them. Only explicitly passed values are reported
@@ -15096,6 +15946,8 @@ class UnichartNotebook:
             ignored = [name for name, val in (('x', x), ('barmode', barmode),
                                               ('color', color), ('ncols', ncols),
                                               ('nrows', nrows),
+                                              ('hspace', hspace), ('vspace', vspace),
+                                              ('subplot_titles', subplot_titles),
                                               ('overlay_sets', overlay_sets))
                        if val is not None]
             # stacklevel 3: past the _uses_method_defaults wrapper, to the
@@ -15110,6 +15962,10 @@ class UnichartNotebook:
             warnings.warn("bar(by='sets') colors bars by variable and ignores color=; "
                           "use var_format(<variable>, color=...) instead.",
                           UserWarning, stacklevel=3)
+
+        if by in ('sets', 'datasets') and subplot_titles is not None:
+            _warn_caller("bar(by='sets') ignores subplot_titles: each subplot is "
+                         "titled by its dataset.")
 
         # Stored form before the call is recorded, as in plot().
         subplot_queries = _check_subplot_queries(subplot_queries)
@@ -15127,12 +15983,10 @@ class UnichartNotebook:
         self._record_plot_call('bar', locals())
 
         needs_x = by != 'dataset_x'
-        missing = [name for name, val in (('x', x), ('y', y))
-                   if val is None and (needs_x or name != 'x')]
-        if missing:
-            print(f"Error: bar() needs {' and '.join(missing)} (none given and none "
-                  "remembered from a previous plotting call).")
+        if self._missing_inputs('bar', **({'x': x} if needs_x else {}), y=y):
             return None
+        if needs_x:
+            x = _single_column('bar()', 'x', x)
 
         y_list = y if isinstance(y, list) else [y]
         markers_list = markers if isinstance(markers, list) else ([markers] if markers else [])
@@ -15157,22 +16011,24 @@ class UnichartNotebook:
                     raise ValueError(f"overlay_sets pairs {o_ds.title_format} with "
                                      f"{a_ds.title_format}, which {why}, so it has "
                                      "no bars to sit on.")
-        self._check_bar_columns(active_sets, ([x] if needs_x else []) + y_list + markers_list)
+        self._check_columns(active_sets, ([x] if needs_x else []) + y_list + markers_list)
         if overlay_datasets:
-            self._check_bar_columns(overlay_datasets, [x] + y_list, what='overlay set')
+            self._check_columns(overlay_datasets, [x] + y_list, what='overlay set')
 
-        categorical_x = x not in self.axis_limits
+        categorical_x = needs_x and x not in self.axis_limits
 
         # by='vars' subplots: one per y, or with a single y one per query.
-        panel_y, subplot_titles = y_list, None
+        panel_y = y_list
         if subplot_queries and by == 'vars':
             _, panel_y, _ = self._subplot_panels(x, y_list, None, subplot_queries, None)
             panel_y = panel_y if isinstance(panel_y, list) else [panel_y]
-            subplot_titles = self._subplot_panel_titles(
-                [(x, yi) for yi in panel_y], None, subplot_queries)
+            if subplot_titles is None:
+                subplot_titles = self._subplot_panel_titles(
+                    [(x, yi) for yi in panel_y], None, subplot_queries)
 
         if by == 'dataset_x':
             fig = unibar_datasets_as_x(
+                xlabel=self.x_label,
                 list_of_datasets=self.sets, y=y_list, agg=agg, markers=markers,
                 variable_formats=self.variable_formats,         # <-- pass through
                 suptitle=self._suptitle(suptitle), figsize=figsize,
@@ -15250,7 +16106,8 @@ class UnichartNotebook:
 
             dec_mode = 'sets' if by in ['sets', 'datasets'] else 'vars'
             dec_items = [(x, yi) for yi in panel_y] if dec_mode == 'vars' else None
-            fig = self._apply_decorations(fig, [], y_list, dec_mode, calc_ncols, dec_items)
+            fig = self._apply_decorations(fig, [], y_list, dec_mode, calc_ncols, dec_items,
+                                          category=[x])
 
             if fig is not None and legend != 'above':
                 # 'above' is how the builders lay the legend out already.
@@ -15265,9 +16122,10 @@ class UnichartNotebook:
     # The box Command
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def box(self, x=None, y=None, by='vars', boxmode=None, points=None, notched=False,
-                color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-                hspace=None, vspace=None, legend=None):
+    def box(self, x=None, y=None, *, by='vars', boxmode=None, points=None, notched=False,
+            color=None, subplot_queries=None, subplot_titles=None, suptitle=None, footer=None, figsize=None,
+            ncols=None, nrows=None, hspace=None, vspace=None, legend=None,
+            suppress_legends=None):
         """
         Unified interface for Box Plots.
 
@@ -15277,6 +16135,37 @@ class UnichartNotebook:
 
         Parameters
         ----------
+        x : str
+            Column holding the categories. Not used for ``by='dataset_x'``.
+        y : str or list of str
+            Column(s) whose distribution is drawn. ``x`` and ``y`` fall back to
+            the previous plotting call's.
+        by : {'vars', 'sets', 'dataset_x'}
+            'vars' (default): a subplot per y column, boxes colored by dataset.
+            'sets' ('datasets'): a subplot per dataset, boxes colored by
+            variable. 'dataset_x': one plot with the datasets as categories and
+            a y-axis per variable. Any other value raises ``ValueError``.
+        color : str, optional
+            One box color for ``by='vars'``. The other layouts color by
+            variable (``var_format`` sets those) and ignore it with a warning.
+        subplot_queries : list, optional
+            A query for each subplot's rows, as :meth:`plot` takes it: one entry
+            per subplot, each a query string like :meth:`query` takes, or
+            ``None``. It applies on top of each set's own :meth:`query`. A set
+            that can't evaluate one (a column it lacks) sits that subplot out; a
+            query no set can evaluate raises. With a single ``y``, each
+            entry gets its own subplot of it, titled by its query::
+
+                uc.box('PHASE', 'EGT', subplot_queries=['ALT < 10000',
+                                                        'ALT >= 10000'])
+
+            With ``by='sets'``, one entry per dataset's subplot; a lone dataset
+            gets a subplot per entry.
+            With ``by='dataset_x'``, one group of datasets along the x-axis per
+            entry, labeled by its query ('all rows' for ``None``).
+        subplot_titles : list of str, optional
+            Titles of the ``by='vars'`` subplots. The other layouts title
+            theirs themselves and ignore it with a warning.
         legend : {'above', 'right', 'off'}, optional
             Legend placement, as in ``plot`` (default 'above', or the
             ``set_default_format(legend=)`` default). 'off' hides it and
@@ -15285,6 +16174,27 @@ class UnichartNotebook:
             ``False`` draws no suptitle and gives its room to the plot.
         """
         if figsize is None: figsize = self.figsize
+        _check_by('box', by)
+        # As in bar: say which passed arguments the chosen view cannot honor.
+        if by == 'dataset_x':
+            ignored = [name for name, val in (('x', x), ('color', color), ('ncols', ncols),
+                                              ('nrows', nrows), ('hspace', hspace),
+                                              ('vspace', vspace),
+                                              ('subplot_titles', subplot_titles))
+                       if val is not None]
+            if ignored:
+                _warn_caller(f"box(by='dataset_x') ignores {', '.join(ignored)}: the "
+                             "datasets are the x categories, each variable has its own "
+                             "axis and color (var_format), and there is a single panel.")
+        elif by in ('sets', 'datasets'):
+            if color is not None:
+                _warn_caller("box(by='sets') colors boxes by variable and ignores color=; "
+                             "use var_format(<variable>, color=...) instead.")
+            if subplot_titles is not None:
+                _warn_caller("box(by='sets') ignores subplot_titles: each subplot is "
+                             "titled by its dataset.")
+        # Stored form before the call is recorded, as in plot().
+        subplot_queries = _check_subplot_queries(subplot_queries)
         boxmode = self._apply_default('boxmode', boxmode, 'group')
         points = self._apply_default('points', points, 'outliers')
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
@@ -15297,14 +16207,31 @@ class UnichartNotebook:
         self.last_x, self.last_y = x, y
         self._record_plot_call('box', locals())
 
+        needs_x = by != 'dataset_x'
+        if self._missing_inputs('box', **({'x': x} if needs_x else {}), y=y):
+            return None
+        if needs_x:
+            x = _single_column('box()', 'x', x)
+
         y_list = y if isinstance(y, list) else [y]
+        active_sets = self._active_sets()
+        if not active_sets: return None
+        self._check_columns(active_sets, ([x] if needs_x else []) + y_list)
+
+        # by='vars' subplots: one per y, or with a single y one per query.
+        panel_y = y_list
+        if subplot_queries and by == 'vars':
+            _, panel_y, _ = self._subplot_panels(x, y_list, None, subplot_queries, None)
+            panel_y = panel_y if isinstance(panel_y, list) else [panel_y]
 
         if by == 'dataset_x':
             fig = unibox_datasets_as_x(
+                xlabel=self.x_label,
                 list_of_datasets=self.sets, y=y_list, boxmode=boxmode,
                 points=points, notched=notched, variable_formats=self.variable_formats,
                 suptitle=self._suptitle(suptitle),
-                figsize=figsize, darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True
+                figsize=figsize, darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
+                subplot_queries=subplot_queries,
             )
             if fig:
                 fig = self._apply_decorations(fig, [], y_list, 'global', 1)
@@ -15326,21 +16253,25 @@ class UnichartNotebook:
                 points=points, notched=notched,
                 suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, y_lim=y_limit, return_axes=True,
+                variable_formats=self.variable_formats,
+                xlabel=self.x_label, ylabel=self.y_label, subplot_queries=subplot_queries,
                 **self._spacing_kwargs(hspace, vspace),
             )
         else:
             fig = unibox(
-                list_of_datasets=self.sets, x=x, y=y, boxmode=boxmode,
+                list_of_datasets=self.sets, x=x, y=panel_y, boxmode=boxmode,
                 points=points, notched=notched, color=color,
                 suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, y_lim=None, return_axes=True,
+                xlabel=self.x_label, ylabel=self.y_label, subplot_titles=subplot_titles,
+                subplot_queries=subplot_queries,
                 **self._spacing_kwargs(hspace, vspace),
             )
             
             if fig:
-                calc_ncols = max(1, _calc_grid(len(y_list), nrows, ncols)[1])
+                calc_ncols = max(1, _calc_grid(len(panel_y), nrows, ncols)[1])
 
-                for idx, yi in enumerate(y_list):
+                for idx, yi in enumerate(panel_y):
                     if yi in self.axis_limits:
                         r = (idx // calc_ncols) + 1
                         c = (idx % calc_ncols) + 1
@@ -15350,11 +16281,11 @@ class UnichartNotebook:
             if x in self.axis_limits:
                 fig.update_xaxes(range=self.axis_limits[x])
             if by in ['sets', 'datasets']:
-                fig = self._apply_decorations(fig, [], y_list, 'sets', 1)
+                fig = self._apply_decorations(fig, [], y_list, 'sets', 1, category=[x])
             else:
-                _nc = max(1, _calc_grid(len(y_list), nrows, ncols)[1])
+                _nc = max(1, _calc_grid(len(panel_y), nrows, ncols)[1])
                 fig = self._apply_decorations(fig, [], y_list, 'vars', _nc,
-                                              [(x, yi) for yi in y_list])
+                                              [(x, yi) for yi in panel_y])
             _legend, _top = _above_legend_layout(self._suptitle(suptitle), figsize)
             fig.update_layout(legend=_legend,
                               margin=dict(r=self._keep_right_margin(fig, 80),
@@ -15372,11 +16303,11 @@ class UnichartNotebook:
     # The histogram Command
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def histogram(self, x=None, y=None, histfunc=None, by='vars', nbins=None,
-                    bin_size=None, bin_start=None, bin_end=None,
-                    histnorm=None, barmode=None, alpha=None,
-                    color=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-                    opacity=None, hspace=None, vspace=None, legend=None):
+    def histogram(self, x=None, y=None, *, by='vars', histfunc=None, nbins=None,
+                  bin_size=None, bin_start=None, bin_end=None, histnorm=None, barmode=None,
+                  alpha=None, color=None, subplot_queries=None, subplot_titles=None, suptitle=None, footer=None,
+                  figsize=None, ncols=None, nrows=None, hspace=None, vspace=None,
+                  legend=None, suppress_legends=None, opacity=None):
         """
         Unified interface for Histograms.
 
@@ -15386,6 +16317,34 @@ class UnichartNotebook:
 
         Parameters
         ----------
+        x : str or list of str
+            Column(s) to bin. Falls back to the previous plotting call's.
+        y : str, optional
+            Column reduced per bin with ``histfunc`` instead of counting rows.
+            Unlike in the other methods it is not remembered: leaving it out
+            always counts.
+        by : {'vars', 'sets'}
+            'vars' (default): a subplot per x column, the datasets overlaid.
+            'sets' ('datasets'): a subplot per dataset. Any other value raises
+            ``ValueError``.
+        subplot_queries : list, optional
+            A query for each subplot's rows, as :meth:`plot` takes it: one entry
+            per subplot, each a query string like :meth:`query` takes, or
+            ``None``. It applies on top of each set's own :meth:`query`. A set
+            that can't evaluate one (a column it lacks) sits that subplot out; a
+            query no set can evaluate raises. With a single ``x``, each
+            entry gets its own subplot of it::
+
+                uc.histogram('EGT', subplot_queries=['ALT < 10000',
+                                                     'ALT >= 10000'])
+
+            With ``by='sets'``, one entry per dataset's subplot; a lone dataset
+            gets a subplot per entry.
+            The subplots of a column then share their bins, and so do the
+            datasets, so the shapes compare.
+        subplot_titles : list of str, optional
+            Titles of the ``by='vars'`` subplots. The other layouts title
+            theirs themselves and ignore it with a warning.
         legend : {'above', 'right', 'off'}, optional
             Legend placement, as in ``plot`` (default 'above', or the
             ``set_default_format(legend=)`` default). 'off' hides it and
@@ -15394,11 +16353,17 @@ class UnichartNotebook:
             ``False`` draws no suptitle and gives its room to the plot.
         """
         if figsize is None: figsize = self.figsize
+        _check_by('histogram', by)
+        if by != 'vars' and subplot_titles is not None:
+            _warn_caller("histogram(by='sets') ignores subplot_titles: each subplot is "
+                         "titled by its dataset.")
         if opacity is not None:
             # stacklevel 3: past the _uses_method_defaults wrapper, to the
             # caller's line (only warnings aimed at __main__ show by default).
             warnings.warn("'opacity' is deprecated, use 'alpha'", DeprecationWarning, stacklevel=3)
             alpha = opacity
+        # Stored form before the call is recorded, as in plot().
+        subplot_queries = _check_subplot_queries(subplot_queries)
         histfunc = self._apply_default('histfunc', histfunc, 'sum')
         histnorm = self._apply_default('histnorm', histnorm, '')
         barmode = self._apply_default('barmode', barmode, 'overlay')
@@ -15412,6 +16377,9 @@ class UnichartNotebook:
         self.last_x = x
         self._record_plot_call('histogram', locals())
 
+        if self._missing_inputs('histogram', x=x): return None
+        y = _single_column('histogram()', 'y', y)
+
         limit = None
         if isinstance(x, str):
             limit = self.axis_limits.get(x)
@@ -15419,6 +16387,14 @@ class UnichartNotebook:
             limit = self.axis_limits.get(x[0])
 
         x_list = x if isinstance(x, list) else [x]
+        active_sets = self._active_sets()
+        if not active_sets: return None
+        self._check_columns(active_sets, x_list + [y])
+
+        # by='vars' subplots: one per x, or with a single x one per query.
+        panel_x = x_list
+        if subplot_queries and by == 'vars' and len(x_list) == 1:
+            panel_x = x_list * len(subplot_queries)
 
         if by in ['sets', 'datasets']:
             fig = unihistogram_by_dataset(
@@ -15428,23 +16404,26 @@ class UnichartNotebook:
                 variable_formats=self.variable_formats, color=color,
                 suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, x_lim=limit, return_axes=True,
+                xlabel=self.x_label, ylabel=self.y_label, subplot_queries=subplot_queries,
                 **self._spacing_kwargs(hspace, vspace),
             )
             if fig:
                 fig = self._apply_decorations(fig, x_list, [], 'sets', 1)
         else:
             fig = unihistogram(
-                list_of_datasets=self.sets, x=x, y=y, histfunc=histfunc, nbins=nbins,
+                list_of_datasets=self.sets, x=panel_x, y=y, histfunc=histfunc, nbins=nbins,
                 bin_size=bin_size, bin_start=bin_start, bin_end=bin_end,
                 histnorm=histnorm, barmode=barmode, alpha=alpha, color=color,
+                subplot_titles=subplot_titles,
                 suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, x_lim=limit, return_axes=True,
+                xlabel=self.x_label, ylabel=self.y_label, subplot_queries=subplot_queries,
                 **self._spacing_kwargs(hspace, vspace),
             )
             if fig:
-                _nc = max(1, _calc_grid(len(x_list), nrows, ncols)[1])
+                _nc = max(1, _calc_grid(len(panel_x), nrows, ncols)[1])
                 fig = self._apply_decorations(fig, x_list, [], 'vars', _nc,
-                                              [(xi, None) for xi in x_list])
+                                              [(xi, None) for xi in panel_x])
 
         if fig is not None and legend != 'above':
             # 'above' is how the builders lay the legend out already.
@@ -15457,14 +16436,20 @@ class UnichartNotebook:
     # The contour Command
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def contour(self, x=None, y=None, z=None, by='vars', contours_coloring='fill',
-                    colorscale=None, interpolate=True, interp_res=100, interp_method='linear',
-                    ncontours=None, overlay_sets=None,
-                    suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, suppress_legends=None,
-                    hspace=None, vspace=None, color=None, linestyle=None, linewidth=None,
-                    legend=None):
+    def contour(self, x=None, y=None, z=None, *, by='vars', contours_coloring='fill',
+                colorscale=None, interpolate=True, interp_res=100, interp_method='linear',
+                ncontours=None, overlay_sets=None, color=None, linestyle=None,
+                linewidth=None, subplot_queries=None, subplot_titles=None, suptitle=None,
+                footer=None,
+                figsize=None, ncols=None, nrows=None, hspace=None, vspace=None, legend=None,
+                suppress_legends=None):
         """
         Unified interface for Contour Plots.
+
+        ``x`` and ``y`` are single columns and ``z`` one or more; left out,
+        each falls back to the previous call's. ``by='vars'`` (default) draws a
+        subplot per ``z`` column, titled by ``subplot_titles`` if given, and
+        ``by='sets'`` one per dataset. Any other ``by`` raises ``ValueError``.
 
         ``overlay_sets`` selects dataset(s) — using the usual selector (int /
         list / 'all' / ``Dataset``) — whose ``(x, y)`` data is drawn on top of
@@ -15490,6 +16475,19 @@ class UnichartNotebook:
         ``contours_coloring='lines'``, which is Plotly's "color the lines
         from the colorscale by z" mode.
 
+        ``subplot_queries`` narrows each subplot's rows with a query of its
+        own, as in :meth:`plot`: a list with one query string (or ``None``) per
+        subplot, on top of each set's own :meth:`query`. With a single ``z``,
+        each entry gets its own subplot of it; with ``by='sets'``, there is one
+        entry per dataset's subplot, or a subplot per entry for a lone dataset.
+        Every subplot of a ``z`` then has the same color range (``scale(z,
+        ...)`` if set). A set that can't evaluate a query sits that subplot
+        out, and a query no set can evaluate raises. Overlay sets are narrowed
+        too, but one that can't evaluate a query, such as a boundary line, is
+        drawn whole. A query that leaves too few points to contour prints so::
+
+            uc.contour('rpm', 'torque', 'eff', subplot_queries=['T < 20', 'T >= 20'])
+
         ``suppress_legends`` (default False) falls back to the
         ``set_default_format`` default when not passed.
 
@@ -15498,6 +16496,13 @@ class UnichartNotebook:
         does the suptitle's.
         """
         if figsize is None: figsize = self.figsize
+        _check_by('contour', by)
+        _check_contour_line_overrides(color, linestyle, linewidth)
+        if by != 'vars' and subplot_titles is not None:
+            _warn_caller("contour(by='sets') ignores subplot_titles: each subplot is "
+                         "titled by its dataset.")
+        # Stored form before the call is recorded, as in plot().
+        subplot_queries = _check_subplot_queries(subplot_queries)
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
         legend = _check_legend(self._apply_default('legend', legend, 'above'))
         ncols, nrows = self._resolve_grid(ncols, nrows)
@@ -15510,17 +16515,23 @@ class UnichartNotebook:
         self.last_x, self.last_y, self.last_z = x, y, z
         self._record_plot_call('contour', locals())
 
-        if z is None:
-            print("Error: Contour plots require a 'z' variable to map to color.")
-            return
-
-        _check_contour_line_overrides(color, linestyle, linewidth)
+        if self._missing_inputs('contour', x=x, y=y, z=z): return None
+        x = _single_column('contour()', 'x', x)
+        y = _single_column('contour()', 'y', y)
+        active_sets = self._active_sets()
+        if not active_sets: return None
+        self._check_columns(active_sets, [x, y] + (z if isinstance(z, list) else [z]))
 
         overlay_datasets = (self._get_uset_slice(overlay_sets)
                             if overlay_sets is not None else [])
 
         limit_x = self.axis_limits.get(x)
         limit_y = self.axis_limits.get(y)
+
+        # by='vars' subplots: one per z, or with a single z one per query.
+        z_list = z if isinstance(z, list) else [z]
+        if subplot_queries and by == 'vars' and len(z_list) == 1:
+            z_list = z_list * len(subplot_queries)
 
         if by in ['sets', 'datasets']:
             fig = unicontour_per_dataset(
@@ -15530,23 +16541,25 @@ class UnichartNotebook:
                 ncontours=ncontours, overlay_datasets=overlay_datasets,
                 suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
+                xlabel=self.x_label, ylabel=self.y_label, subplot_queries=subplot_queries,
                 color=color, linestyle=linestyle, linewidth=linewidth,
                 **self._spacing_kwargs(hspace, vspace),
             )
         else:
             fig = unicontour(
-                list_of_datasets=self.sets, x=x, y=y, z=z,
+                subplot_titles=subplot_titles,
+                list_of_datasets=self.sets, x=x, y=y, z=z_list,
                 contours_coloring=contours_coloring, colorscale=colorscale,
                 interpolate=interpolate, interp_res=interp_res, interp_method=interp_method,
                 ncontours=ncontours, overlay_datasets=overlay_datasets,
                 suptitle=self._suptitle(suptitle), figsize=figsize, ncols=ncols, nrows=nrows,
                 darkmode=self.darkmode, axis_limits=self.axis_limits, return_axes=True,
+                xlabel=self.x_label, ylabel=self.y_label, subplot_queries=subplot_queries,
                 color=color, linestyle=linestyle, linewidth=linewidth,
                 **self._spacing_kwargs(hspace, vspace),
             )
             
         if fig:
-            z_list = z if isinstance(z, list) else [z]
             if by in ['sets', 'datasets']:
                 fig = self._apply_decorations(fig, [x], [y], 'sets', 1,
                                               highlight_layer='above')
@@ -15571,14 +16584,13 @@ class UnichartNotebook:
     # The polar Command
     # ------------------------------------------------------------------
     @_uses_method_defaults
-    def polar(self, x=None, y=None, z=None, by='vars', thetaunit='degrees',
+    def polar(self, x=None, y=None, z=None, *, by='vars', thetaunit='degrees',
               direction='counterclockwise', rotation=None, hole=None,
-              contours_coloring='fill', colorscale=None, interpolate=True,
-              interp_res=100, interp_method='linear', ncontours=None,
-              overlay_sets=None, color=None, subplot_titles=None, suptitle=None,
-              footer=None, figsize=None, ncols=None, nrows=None, legend=None,
-              suppress_legends=None, hspace=None, vspace=None, marker_interval=None,
-              linestyle=None, linewidth=None):
+              contours_coloring='fill', colorscale=None, interpolate=True, interp_res=100,
+              interp_method='linear', ncontours=None, overlay_sets=None, color=None,
+              linestyle=None, linewidth=None, marker_interval=None, subplot_queries=None,
+              subplot_titles=None, suptitle=None, footer=None, figsize=None, ncols=None, nrows=None, hspace=None,
+              vspace=None, legend=None, suppress_legends=None):
         """Polar plot: ``x`` is the angle and ``y`` the radius. Given ``z``, a
         polar contour map of ``z`` over the angle/radius plane instead.
 
@@ -15653,6 +16665,19 @@ class UnichartNotebook:
         marker_interval : optional
             Without ``z``: show only some of each trace's markers, as in
             ``plot``.
+        subplot_queries : list, optional
+            A query for each subplot's rows, as :meth:`plot` takes it: one entry
+            per subplot, each a query string like :meth:`query` takes, or
+            ``None``. It applies on top of each set's own :meth:`query`. A set
+            that can't evaluate one (a column it lacks) sits that subplot out; a
+            query no set can evaluate raises. With a single ``y``
+            (or, for a contour map, a single ``z``), each entry gets its own
+            subplot of it.
+
+            With ``by='sets'``, one entry per dataset's subplot; a lone dataset
+            gets a subplot per entry.
+            Overlay sets are narrowed too, but one that can't evaluate a query,
+            such as a boundary line, is drawn whole.
         subplot_titles : list of str, optional
             Titles of the by='vars' subplots (default: the radius column, or
             the ``z`` column, of each).
@@ -15678,8 +16703,7 @@ class UnichartNotebook:
         uc.polar(x='theta', y='radius', z='pt_ratio', overlay_sets=0)
         """
         if figsize is None: figsize = self.figsize
-        if by not in ('vars', 'sets', 'datasets'):
-            raise ValueError(f"by must be 'vars' or 'sets' ('datasets'), got {by!r}")
+        _check_by('polar', by)
         for name, val, allowed in (('thetaunit', thetaunit, _POLAR_THETAUNITS),
                                    ('direction', direction, _POLAR_DIRECTIONS)):
             if val not in allowed:
@@ -15706,7 +16730,9 @@ class UnichartNotebook:
                                      f"got {val!r}")
             _check_contour_line_overrides(color, linestyle, linewidth)
 
-        legend = self._apply_default('legend', legend, 'above')
+        # Stored form before the call is recorded, as in plot().
+        subplot_queries = _check_subplot_queries(subplot_queries)
+        legend = _check_legend(self._apply_default('legend', legend, 'above'))
         suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
         marker_interval = _check_marker_interval(marker_interval)
         ncols, nrows = self._resolve_grid(ncols, nrows)
@@ -15719,15 +16745,16 @@ class UnichartNotebook:
             self.last_z = z
         self._record_plot_call('polar', locals())
 
-        missing = [name for name, val in (('x', x), ('y', y)) if val is None]
-        if missing:
-            print(f"Error: polar() needs {' and '.join(missing)} (none given and none "
-                  "remembered from a previous plotting call).")
-            return None
+        if self._missing_inputs('polar', x=x, y=y): return None
         if contour and (isinstance(x, list) or isinstance(y, list)):
             raise ValueError("polar() with z takes one x (angle) and one y (radius) "
                              f"column, got x={x!r}, y={y!r}; put several fields in z.")
         per_set = by in ('sets', 'datasets')
+        if per_set:
+            x = _single_column("polar(by='sets')", 'x', x)
+            if subplot_titles is not None:
+                _warn_caller("polar(by='sets') ignores subplot_titles: each subplot is "
+                             "titled by its dataset.")
         ignored = [name for name, val, unused in (
             ('color', color, per_set and not contour),
             ('marker_interval', marker_interval, contour),
@@ -15748,18 +16775,28 @@ class UnichartNotebook:
         x_list = x if isinstance(x, list) else [x]
         y_list = y if isinstance(y, list) else [y]
         z_list = (z if isinstance(z, list) else [z]) if contour else []
-        active_sets = [d for d in self.sets if d.select]
+        active_sets = self._active_sets()
         if not active_sets:
-            print("No datasets selected.")
             return None
-        self._check_bar_columns(active_sets, x_list + y_list + z_list)
+        self._check_columns(active_sets, x_list + y_list + z_list)
+
+        # by='vars' subplots: one per z or x/y pair, or with only one of those
+        # one per query.
+        panel_x, panel_y, panel_z = x, y, z_list
+        if subplot_queries and not per_set:
+            if not contour:
+                panel_x, panel_y, _ = self._subplot_panels(x, y, None, subplot_queries, None)
+            elif len(z_list) == 1:
+                panel_z = z_list * len(subplot_queries)
 
         common = dict(
+            subplot_queries=subplot_queries,
             thetaunit=thetaunit, direction=direction, rotation=rotation, hole=hole,
             suptitle=self._suptitle(suptitle), darkmode=self.darkmode, legend=legend,
             figsize=figsize, ncols=ncols, nrows=nrows, axis_limits=self.axis_limits,
             return_axes=True, **self._spacing_kwargs(hspace, vspace),
         )
+        n_set_panels = len(_set_query_panels(active_sets, subplot_queries)) if per_set else 0
         if contour:
             contour_kw = dict(
                 list_of_datasets=self.sets, x=x, y=y, z=z,
@@ -15772,23 +16809,24 @@ class UnichartNotebook:
                 **common)
             if per_set:
                 fig = unipolar_contour_per_dataset(**contour_kw)
-                cells = [(x, y)] * len(active_sets)
+                cells = [(x, y)] * n_set_panels
             else:
-                fig = unipolar_contour(subplot_titles=subplot_titles, **contour_kw)
-                cells = [(x, y)] * len(z_list)
+                fig = unipolar_contour(subplot_titles=subplot_titles,
+                                       **{**contour_kw, 'z': panel_z})
+                cells = [(x, y)] * len(panel_z)
         elif per_set:
             fig = unipolar_per_dataset(
                 list_of_datasets=self.sets, x=x, y=y,
                 variable_formats=self.variable_formats, color_cycle=self.color_map,
                 display_parms=self.display_parms, marker_interval=marker_interval, **common)
-            cells = [(x_list[0], y_list[0])] * len(active_sets)
+            cells = [(x_list[0], y_list[0])] * n_set_panels
         else:
-            fig = unipolar(list_of_datasets=self.sets, x=x, y=y,
+            fig = unipolar(list_of_datasets=self.sets, x=panel_x, y=panel_y,
                            color=None if color == 'set' else color,
                            display_parms=self.display_parms,
                            subplot_titles=subplot_titles, marker_interval=marker_interval,
                            variable_formats=self.variable_formats, **common)
-            cells = _xy_pairs(x, y)
+            cells = _xy_pairs(panel_x, panel_y)
         if fig is None:
             return None
 
@@ -15796,6 +16834,9 @@ class UnichartNotebook:
         # contour); over points and lines it stays underneath.
         fig = self._apply_polar_decorations(fig, cells,
                                             highlight_layer='above' if contour else 'below')
+        setattr(fig, _AXIS_SHARED_ATTR,
+                {_polar_subplot_key(i): y_list if per_set else [r_col]
+                 for i, (_, r_col) in enumerate(cells)})
 
         self._place_legend(fig, legend, suptitle, figsize)
         return self._finalize(fig, suppress_legends, footer=footer or self.footer)
@@ -17744,6 +18785,7 @@ class UnichartNotebook:
         ("Loading & data",   ['load', 'register_reader', 'load_df',
                               'load_clipboard', 'combine_sets',
                               'combine', 'add_column', 'set_column',
+                              'add_equations', 'clear_default_equations',
                               'save_session', 'load_session']),
         ("Selection",        ['select', 'selected', 'omit', 'query', 'restore',
                               'clear_data']),
@@ -17764,7 +18806,7 @@ class UnichartNotebook:
                               'var_format', 'clear_var_format', 'list_var_formats',
                               'set_display_parms', 'set_title', 'set_default_format',
                               'reset_format', 'set_font_sizes', 'get_font_sizes',
-                              'toggle_darkmode', 'set_plot_style', 'scale',
+                              'toggle_darkmode', 'set_plot_style', 'scale', 'unit',
                               'set_plot_size', 'grid', 'watermark',
                               'set_static_images', 'set_copy_buttons']),
         ("Analysis & stats", ['delta', 'table', 'table_read', 'summary', 'reg_info',
@@ -17995,8 +19037,24 @@ class UnichartNotebook:
                         params[key] = names[0]
         return params
 
+    @staticmethod
+    def _shared_axis_params(fig, x_list, y_list):
+        """``{axis layout key: [parameters]}`` for a by='sets' figure, whose
+        panels all show the same parameters. With secondary y axes, the first
+        y is on the primary ones and the rest on the secondary."""
+        shared = {}
+        if x_list:
+            shared.update(dict.fromkeys(_layout_axis_keys(fig, 'x'), x_list))
+        if y_list:
+            keys = _layout_axis_keys(fig, 'y')
+            second = {k for k in keys if fig.layout[k].overlaying}
+            for k in keys:
+                shared[k] = (y_list[1:] if k in second
+                             else y_list[:1] if second else y_list)
+        return shared
+
     def _apply_decorations(self, fig, x_vars, y_vars, mode, calc_ncols, plot_items=None,
-                           highlight_layer='below', refs=None):
+                           highlight_layer='below', refs=None, category=None):
         """
         Apply stored lines and highlights to a figure.
 
@@ -18004,6 +19062,9 @@ class UnichartNotebook:
         ``(xref, yref)`` pair, for figures whose panels don't sit on a regular
         ``calc_ncols`` grid (``plot_marginal``'s main panel plus its two
         marginals). Without it, an item's position is computed from its index.
+
+        ``category`` lists the x parameter of a by='sets' bar or box plot,
+        which takes no decorations but can carry a :meth:`unit`.
 
         ``highlight_layer`` controls whether highlight rectangles are drawn below
         or above the traces. It defaults to ``'below'`` so data marks stay on top
@@ -18026,6 +19087,9 @@ class UnichartNotebook:
         setattr(fig, _AXIS_PARAMS_ATTR,
                 self._decoration_axis_params(fig, x_list, y_list, mode,
                                              plot_items, _item_refs))
+        if mode == 'sets':
+            setattr(fig, _AXIS_SHARED_ATTR,
+                    self._shared_axis_params(fig, category or x_list, y_list))
 
         legend_kw = self._line_legend_kwargs()
 

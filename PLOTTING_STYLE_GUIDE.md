@@ -57,12 +57,18 @@ def uniXXX(list_of_datasets, x, y, [z,]
 
 ### Notebook method
 ```python
-def XXX(self, x=None, y=None, [z=None,] [markers=None,]
+def XXX(self, x=None, y=None, [z=None,] *,
         by='vars',
-        <plot-specific>,
-        figsize=(12, 8), ncols=None, nrows=None,
-        suptitle=None, suppress_legends=False):
+        <plot-specific>,                  # markers, histfunc, overlay_sets, ...
+        color=None,
+        subplot_titles=None, suptitle=None, footer=None,
+        figsize=None, ncols=None, nrows=None, hspace=None, vspace=None,
+        legend=None, suppress_legends=None):
 ```
+Only the columns are positional; everything after the `*` is keyword-only, so
+adding a parameter in its place never breaks a caller. `test_plot_signatures_agree`
+checks the shared order.
+
 `x`/`y`/`z` default to `None` and fall back to `self.last_*`. `figsize`,
 `ncols`, `nrows`, `suptitle`, `suppress_legends` are the common tail; gridded
 methods also take `hspace`/`vspace` and forward
@@ -87,7 +93,9 @@ methods also take `hspace`/`vspace` and forward
 
 Branch on the per-dataset case with `if by in ['sets', 'datasets']:` — both spellings
 must work (see `:4291`, `:4439`, `:4502`). Do not invent new `by` values without
-adding the matching `uniXXX_<layout>` render function.
+adding the matching `uniXXX_<layout>` render function. List the layouts a method
+draws in `_BY_LAYOUTS`; `_check_by(method, by)` raises on any other, and the
+board uses the table to drop a `by` its new plot type can't draw.
 
 ---
 
@@ -97,13 +105,22 @@ Every notebook method follows this contract. Deviate only with a comment saying 
 
 ```python
 def XXX(self, x=None, y=None, by='vars', ..., suptitle=None, suppress_legends=False):
+    _check_by('XXX', by)                            # 0. bad arguments raise first,
+    legend = _check_legend(...)                     #    while last_fig is intact
     self._clear_last_fig()                          # 1. reset cached figure  (:5236)
 
     if x is None: x = self.last_x                   # 2. resolve + remember inputs
     if y is None: y = self.last_y
     self.last_x, self.last_y = x, y
 
+    self._record_plot_call('XXX', locals())
+
+    if self._missing_inputs('XXX', x=x, y=y): return None   # says what is missing
+    x = _single_column('XXX()', 'x', x)              #    where only one is allowed
     y_list = y if isinstance(y, list) else [y]       # 3. normalize, read axis_limits
+    active_sets = self._active_sets()                #    prints when there are none
+    if not active_sets: return None
+    self._check_columns(active_sets, [x] + y_list)   #    raise / warn on missing ones
 
     if by in ['sets', 'datasets']:                  # 4. dispatch, threading state
         fig = uniXXX_per_dataset(
@@ -127,7 +144,25 @@ def XXX(self, x=None, y=None, by='vars', ..., suptitle=None, suppress_legends=Fa
     return fig                                        # 6. always return the figure
 ```
 
+How a method answers input it can't draw — the same in every method:
+
+| Input | Answer |
+|-------|--------|
+| Bad argument value (`by`, `legend`, a list where one column goes) | `ValueError` |
+| Column no selected set has / only some have | `ValueError` / warning, drawn where present |
+| No set selected; no `x`/`y` given or remembered | print why, return `None` |
+| Argument the chosen `by` can't use | ignored, with `_warn_caller(...)` |
+
+`by`, `legend` and the like are checked before `_clear_last_fig()`, so a call
+they refuse leaves `last_fig` alone. Columns are checked once `x`/`y` are
+resolved, by when the last figure is cleared and `last_x`/`last_y` are set.
+
+Use `_warn_caller` rather than counting a `stacklevel`: it finds the caller's
+line through the `_uses_method_defaults` wrapper and `plot`'s hand-offs.
+
 State passthrough rules:
+- `xlabel=self.x_label`, `ylabel=self.y_label` — every Cartesian layout, except
+  a `ylabel` where several y axes are told apart by their variables' names.
 - `suptitle=suptitle or self.suptitle` — explicit arg wins, else notebook default.
 - `darkmode=self.darkmode`, `axis_limits=self.axis_limits`, `return_axes=True` —
   always.
@@ -159,6 +194,12 @@ State passthrough rules:
 | `_template_name()` | — | Plotly template for the active `(plot_style, darkmode)` pair |
 | `_apply_style(fig)` | — | re-theme a finished figure for the active plot style |
 | `_finalize(fig, suppress_legends)` | `:4058` | shared tail: style + `legend_entry` entries + fonts + suppress + cache `last_fig` |
+| `_check_by(method, by)` / `_check_legend(legend)` | module level | refuse a bad `by` / `legend` up front |
+| `_single_column(method, name, value)` | module level | unwrap a one-item list, refuse a longer one |
+| `_warn_caller(message)` | module level | warn at the caller's line, whatever is in between |
+| `self._missing_inputs(method, x=x, ...)` | near `_resolve_grid` | say which required columns have no value |
+| `self._active_sets()` | near `_resolve_grid` | the selected sets; prints when there are none |
+| `self._check_columns(sets, columns)` | near `_resolve_grid` | raise / warn on missing columns |
 | `_clear_last_fig()` | `:5236` | reset cached figure at method start |
 
 If you need grid math or layout scaffolding and one of these fits, call it — do not
@@ -264,6 +305,9 @@ convention and so a future cleanup has a checklist. Priority high → low.
    line/scatter plots. Wiring it in (via `_resolve_var_format`, already used by
    `uniplot_ymultaxis`) would make variable color universal and remove a confusing
    gap. *Recommended direction.*
+   *Partly done:* `uniplot_per_dataset` and `unibox_per_dataset` now honor it,
+   so every `by='sets'` layout where the variables are the series does.
+   `uniplot` still doesn't, on purpose: there color tells the datasets apart.
 
 4. ~~**Expose `color=None` on `bar()`**~~ **DONE.** `bar` now takes `color` and
    threads it to the `by='vars'` branch (`unibar`, which already accepts it),
@@ -291,6 +335,13 @@ convention and so a future cleanup has a checklist. Priority high → low.
    per-plot-type semantics, not boilerplate. A new method's post-processing is:
    compute `calc_ncols = max(1, _calc_grid(n, nrows, ncols)[1])`, call
    `_apply_decorations`, apply any axis-limit ranges, then `return self._finalize(fig, suppress_legends)`.
+
+6. ~~**Give the notebook methods one argument order.**~~ **DONE.** Everything past
+   `x, y` (and `z`) is keyword-only, in the order of §2.
+
+7. **`by='sets'` default variable colors differ:** `polar` cycles the notebook's
+   `color_map`, the others Plotly's qualitative palette. Unifying them changes
+   how existing figures look.
 
 ---
 
@@ -343,23 +394,34 @@ def univiolin_per_dataset(list_of_datasets, x, y, points='outliers',
 
 ### Notebook method (Layer B)
 ```python
-def violin(self, x=None, y=None, by='vars', points='outliers',
-           figsize=(12, 8), ncols=None, nrows=None,
-           suptitle=None, suppress_legends=False):
+def violin(self, x=None, y=None, *, by='vars', points='outliers',
+           suptitle=None, footer=None, figsize=None, ncols=None, nrows=None,
+           legend=None, suppress_legends=None):
     """Unified interface for Violin Plots."""
+    if figsize is None: figsize = self.figsize
+    _check_by('violin', by)                      # add 'violin' to _BY_LAYOUTS
+    legend = _check_legend(self._apply_default('legend', legend, 'above'))
+    suppress_legends = self._apply_default('suppress_legends', suppress_legends, False)
+    ncols, nrows = self._resolve_grid(ncols, nrows)
     self._clear_last_fig()
 
     if x is None: x = self.last_x
     if y is None: y = self.last_y
     self.last_x, self.last_y = x, y
+    self._record_plot_call('violin', locals())
 
+    if self._missing_inputs('violin', x=x, y=y): return None
+    x = _single_column('violin()', 'x', x)
     y_list = y if isinstance(y, list) else [y]
+    active_sets = self._active_sets()
+    if not active_sets: return None
+    self._check_columns(active_sets, [x] + y_list)
 
     if by in ['sets', 'datasets']:
         fig = univiolin_per_dataset(
             list_of_datasets=self.sets, x=x, y=y, points=points,
             variable_formats=self.variable_formats,
-            suptitle=suptitle or self.suptitle, figsize=figsize,
+            suptitle=self._suptitle(suptitle), figsize=figsize,
             ncols=ncols, nrows=nrows, darkmode=self.darkmode, return_axes=True,
         )
         mode = 'sets'
@@ -367,17 +429,18 @@ def violin(self, x=None, y=None, by='vars', points='outliers',
         fig = univiolin(
             list_of_datasets=self.sets, x=x, y=y, points=points,
             variable_formats=self.variable_formats,
-            suptitle=suptitle or self.suptitle, figsize=figsize,
+            suptitle=self._suptitle(suptitle), figsize=figsize,
             ncols=ncols, nrows=nrows, darkmode=self.darkmode, return_axes=True,
         )
         mode = 'vars'
 
     if fig:
-        n_items = len([d for d in self.sets if d.select]) if mode == 'sets' else len(y_list)
+        n_items = len(active_sets) if mode == 'sets' else len(y_list)
         calc_ncols = max(1, _calc_grid(n_items, nrows, ncols)[1])
         plot_items = [(x, yi) for yi in y_list] if mode == 'vars' else None
         fig = self._apply_decorations(fig, [x], y_list, mode, calc_ncols, plot_items)
-        fig = self._finalize(fig, suppress_legends)   # fonts + suppress + last_fig
+        self._place_legend(fig, legend, suptitle, figsize)
+        fig = self._finalize(fig, suppress_legends, footer=footer or self.footer)
 
     return fig
 ```

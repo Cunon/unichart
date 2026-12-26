@@ -148,6 +148,22 @@ uc.delta(base_idx=0, study_indices='all', delta_parms='temperature')
 - `load_clipboard()` — pull a table straight from the system clipboard.
 - `add_column`, `set_column`, `combine_sets` / `combine`, `clear_data` — manage
   the shared frame after loading.
+- `add_equations(equations, uset_slice='all', default=False)` — create columns
+  from a dictionary of functions. Each function gets one set's DataFrame, and
+  equations can use each other's columns in any order:
+
+  ```python
+  eqs = {'PR':  lambda d: d['P3'] / d['P2'],
+         'PCT': lambda d: 100 * d['PR'] / d['PR'].max()}
+
+  uc.add_equations(eqs)                  # every loaded set
+  uc.add_equations(eqs, [0, 2])          # only sets 0 and 2
+  uc.add_equations(eqs, default=True)    # loaded sets and every later load
+  uc.add_equations(eqs, default='only')  # later loads only
+  ```
+
+  `uc.default_equations` shows what later loads will get, and
+  `clear_default_equations()` stops it.
 
 ### Selecting & querying
 
@@ -170,7 +186,11 @@ list of ints, `'all'`, or `'selected'`.
 
 All plotting methods return an interactive Plotly `go.Figure` (cached in
 `uc.last_fig`) and share layout options (`figsize`, `ncols`/`nrows`,
-`hspace`/`vspace`, `suptitle`, `footer`, `legend`, `by`).
+`hspace`/`vspace`, `suptitle`, `footer`, `legend`, `by`). Only the columns
+(`x`, `y`, `z`) can be passed by position; the rest are keywords. They also share how
+they answer bad input: an unknown `by` or a column no selected set has raises
+`ValueError`, an argument the chosen `by` can't use is ignored with a warning,
+and with nothing selected the call says so and returns `None`.
 
 | Method | What it draws |
 |--------|---------------|
@@ -178,8 +198,8 @@ All plotting methods return an interactive Plotly `go.Figure` (cached in
 | `plot_ymult(x, y)` | One plot, multiple stacked/overlaid Y axes for differently-scaled variables. |
 | `plot_marginal(x, y, marginal=)` | Scatter with marginal distribution strips: `x`'s distribution above the plot, `y`'s to its right (`'histogram'` default, or `'box'`, `'violin'`, `'rug'`, `'kde'`; `marginal_x`/`marginal_y` set one side or drop it with `False`). Also `plot(x, y, by='marginal')`. |
 | `bar(x, y, barmode=, agg=, overlay_sets=, subplot_queries=)` | Bar charts: one bar per dataset and `x` category, height = `agg` of `y` over that category's rows (`'mean'` default; any pandas reducer name, a callable, or `agg=False` for pre-reduced rows). Grouped or stacked; hover shows the reducer and row count. `overlay_sets` draws other datasets' values of the same `y` as markers over the bars; a dict (`{0: 1, 3: 2}`) pairs each with particular bar sets. `subplot_queries` gives each subplot (or, with `by='dataset_x'`, each group of datasets) a query of its own. `by='dataset_x'` puts the datasets on x, in their own colors, with a fill pattern and y-axis per variable. |
-| `box(x, y, points=, notched=)` | Box / distribution plots. |
-| `histogram(x, histfunc=, nbins=)` | Histograms with configurable binning and normalization. |
+| `box(x, y, points=, notched=, subplot_queries=)` | Box / distribution plots. |
+| `histogram(x, histfunc=, nbins=, subplot_queries=)` | Histograms with configurable binning and normalization. |
 | `contour(x, y, z, overlay_sets=)` | Filled/line contour maps from scattered data, with optional scatter overlays. |
 | `polar(x, y, z=, direction=)` | Polar axes: `x` is the angle (`thetaunit='degrees'` or `'radians'`), `y` the radius, styled like `plot`. With `z`, a polar contour map instead, the way `contour` draws one: samples round the whole circle wrap seamlessly, and rake × ring surveys are interpolated along the rings and radii. `direction='clockwise'` gives a compass (0° at the top); `rotation=` and `hole=` move the start and open the middle. |
 | `table(cols=, x_in=, kind=)` | Rendered data table; optionally interpolate values at given `x_in` points. |
@@ -191,6 +211,8 @@ uc.bar(x='config', y='efficiency', barmode='group', agg='mean')
 uc.bar(x='config', y='efficiency', overlay_sets=[1, 2])   # sets 1, 2 as markers
 uc.bar(x='config', y='efficiency', overlay_sets={0: 1, 3: 2})  # 1 on 0's bars, 2 on 3's
 uc.bar(x='config', y='efficiency', subplot_queries=['rpm < 3000', 'rpm >= 3000'])
+uc.box(x='config', y='efficiency', subplot_queries=['rpm < 3000', 'rpm >= 3000'])  # also histogram,
+                                                          # contour, polar and plot_marginal
 uc.histogram(x='error', nbins=40, histnorm='probability')
 uc.contour(x='rpm', y='torque', z='efficiency', overlay_sets=[1, 2])
 uc.polar(x='angle', y='spl', direction='clockwise')
@@ -473,6 +495,7 @@ uc.scale('pressure', (0, 100))                            # fix an axis range
 uc.get_scales()                                           # {'pressure': (0, 100)}
 uc.scale({'pressure': (0, 100), 'rpm': 'reset'})         # several at once; takes get_scales()' dict
 uc.freeze_scales()                                        # keep the last plot's ranges for later plots
+uc.unit('efficiency', '%')                                # tick labels read 50%; also a list or a dict
 uc.suptitle = 'Overview'; uc.footer = 'source: rig A'      # figure text
 ```
 
@@ -675,11 +698,12 @@ Two consistent rules cover every reset:
    uc.highlight('rpm', 'reset')     # remove highlights on one column
    uc.legend_entry('all', 'reset')  # remove custom legend entries
    uc.scale('all', 'reset')         # clear every fixed axis range
+   uc.unit('all', 'reset')          # clear every axis unit
    ```
 
 2. **`reset_format()` is the single bulk-reset hub**, with optional scopes
    `'sets'`, `'vars'`, `'lines'`, `'highlights'`, `'legend_entries'`,
-   `'scales'`, `'fonts'`, `'plot_size'`, `'grid'`, `'watermark'`,
+   `'scales'`, `'units'`, `'fonts'`, `'plot_size'`, `'grid'`, `'watermark'`,
    `'defaults'`, `'all'`:
 
    ```python
@@ -928,6 +952,12 @@ metavars and choices in green, section headings in bold — and plain the moment
 it's piped or redirected. `NO_COLOR=1` turns it off; `FORCE_COLOR=1` forces it
 back on.
 
+#### A standalone Windows exe
+
+[`windows_exe/`](https://github.com/Cunon/unichart/tree/main/windows_exe) has the recipe for `unichart.exe`: the explorer, Python and
+every dependency in one file, for Windows machines without Python.
+Double-click it, or drop data files on its icon.
+
 #### A window of its own (`--app`)
 
 By default the explorer opens in a browser tab, next to everything else you had
@@ -1056,6 +1086,7 @@ Dash is imported lazily, so the core toolkit never requires it.
 - **[`demo_notebooks/`](https://github.com/Cunon/unichart/tree/main/demo_notebooks)** — runnable examples covering the main
   features:
   - `UnichartNotebook_Tutorial.ipynb`, `unichart_data_model_tutorial.ipynb` — start here.
+  - `add_equations_demo.ipynb` — calculated columns from a dictionary of functions.
   - `dashboard_demo.ipynb`, `dashboard_contour_demo.ipynb`,
     `dashboard_progression_demo.ipynb` — dashboards.
   - `delta_complete_demo.ipynb` (every `delta()` option, including multi-key

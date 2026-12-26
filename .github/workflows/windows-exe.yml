@@ -1,0 +1,53 @@
+name: Windows exe
+
+# Builds the standalone unichart.exe (see windows_exe/README.md) on a real
+# Windows machine. Start it by hand: Actions > Windows exe > Run workflow. The
+# finished run has the exe under Artifacts. It also runs on pull requests that
+# change the recipe, to show that it still builds.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - windows_exe/**
+      - .github/workflows/windows-exe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install ".[all]" pyinstaller openpyxl xlrd pyarrow
+      - run: pyinstaller --noconfirm windows_exe/unichart.spec
+      - name: Try the exe
+        run: |
+          exe="$PWD/dist/unichart.exe"
+          data="$PWD/gallery/dyno_runs.csv"
+          mkdir "$RUNNER_TEMP/try"
+          cd "$RUNNER_TEMP/try"
+          "$exe" --version
+          "$exe" "$data" --info
+          "$exe" "$data" --html board.html
+          test -s board.html
+          # The explorer itself: it has to come up and serve its page.
+          "$exe" "$data" --no-browser --port 8291 > explorer.log 2>&1 &
+          trap 'cat explorer.log; taskkill //F //IM unichart.exe' EXIT
+          curl -sSf --retry 60 --retry-delay 1 --retry-connrefused -o page.html http://127.0.0.1:8291/
+          grep -qi '<title>' page.html
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: unichart-exe
+          path: dist/unichart.exe
+          if-no-files-found: error

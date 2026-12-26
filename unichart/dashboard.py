@@ -334,6 +334,16 @@ def _selected_indices(uc):
     return [ds.index for ds in uc.sets if ds.select]
 
 
+@functools.lru_cache(maxsize=None)
+def _all_option_names(cls):
+    """Every argument name one of ``cls``'s plot methods takes."""
+    from ._core import _BY_LAYOUTS, _plot_kwargs
+
+    return frozenset().union(
+        *(inspect.signature(getattr(cls, m)).parameters for m in PLOT_METHODS),
+        *(_plot_kwargs(by) for by in _BY_LAYOUTS['plot']))
+
+
 def _passthrough_kwargs(method_fn, extra):
     """Filter a panel's passthrough ``kwargs`` to what ``method_fn`` will accept.
 
@@ -341,15 +351,29 @@ def _passthrough_kwargs(method_fn, extra):
     ``by``, ...). Because the plot-type switch can change the method at runtime, a
     kwarg meant for one method (e.g. ``nbins`` for histogram) must be silently
     dropped for another (e.g. bar) instead of raising. We keep a kwarg only if the
-    target method names it, or accepts ``**kwargs``. Control-owned keys (x/y/
-    suptitle/legend) are never taken from here."""
+    target method names it, or its ``**kwargs`` reaches it. A ``by`` layout the
+    target doesn't draw but another method does (bar's ``'dataset_x'``) is
+    dropped the same way, leaving the target's default. A name or ``by`` no
+    method knows is kept where it can be reported, so a typo shows in the panel.
+    Control-owned keys (x/y/suptitle/legend) are never taken from here."""
     if not extra:
         return {}
+    from ._core import _BY_LAYOUTS, _plot_kwargs
+
+    method = method_fn.__name__
     params = inspect.signature(method_fn).parameters
-    accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD
-                         for p in params.values())
-    return {k: v for k, v in extra.items()
-            if k not in _CONTROL_KEYS and (accepts_var_kw or k in params)}
+    extra = {k: v for k, v in extra.items() if k not in _CONTROL_KEYS}
+    by, layouts = extra.get('by'), _BY_LAYOUTS.get(method, ())
+    if by not in layouts and any(by in known for known in _BY_LAYOUTS.values()):
+        extra.pop('by', None)
+    accepted = set(params)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        accepted |= _plot_kwargs('marginal' if method == 'plot_marginal'
+                                 else extra.get('by', 'vars'))
+        # Names some method takes, so they were meant for that one.
+        known = _all_option_names(type(method_fn.__self__))
+        accepted |= set(extra) - known
+    return {k: v for k, v in extra.items() if k in accepted}
 
 
 @_accepts_nb
