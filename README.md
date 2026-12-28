@@ -725,7 +725,9 @@ Two consistent rules cover every reset:
 - **`delta(base_idx, study_indices, delta_parms=...)`** — compute absolute
   (`DL_<P>`) and percentage (`DLPCT_<P>`) differences of each study dataset
   against a baseline, aligned on one or more key columns (with optional
-  interpolation at specified `x_ins`). `align_on=['altitude', 'mach_number']`
+  interpolation at specified `x_ins`). Each `DLPCT_<P>` gets the unit `'%'`
+  on its tick labels, as if by `uc.unit`, and `DL_<P>` takes the unit of `P`
+  when it has one. `align_on=['altitude', 'mach_number']`
   compares across a flight envelope. `match=` picks how rows are paired:
   `'nearest'` (the default), `'interp'` (base values interpolated at each
   study point), `'exact'`, or `'row'` (by position, for sets with no usable

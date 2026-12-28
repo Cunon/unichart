@@ -29,6 +29,8 @@ First release on PyPI.
 - `unit('efficiency', '%')` shows a unit on the tick labels of a parameter's
   axes and colorbars, in every plot method. It takes a list or a dict too, is
   saved with the session, and is cleared by `'reset'` or `reset_format('units')`.
+  `delta()` sets `'%'` on each `DLPCT_<P>` column it creates, and gives
+  `DL_<P>` the unit of `P`.
 - `plot_defaults()` and its siblings (`bar_defaults()`, `table_defaults()`,
   `save_png_defaults()`, ...) store default arguments for their method; a later
   call uses them for whatever it leaves out. `uc.plot_defaults` used to be the

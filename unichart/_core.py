@@ -12072,6 +12072,11 @@ class UnichartNotebook:
             DL_<P>      study value minus base value
             DLPCT_<P>   100 * (study - base) / base   (NaN where base == 0)
 
+        Each ``DLPCT_<P>`` is given the unit ``'%'`` (as ``unit('DLPCT_<P>',
+        '%')`` would), so its tick labels read ``5%``; this replaces any unit
+        set for that name. When ``P`` has a unit, ``DL_<P>`` gets the same one,
+        unless ``DL_<P>`` already has a unit of its own.
+
         Base-side values are surfaced only under a standardized ``<name>_BASE``
         name, via two complementary controls — nothing from the base set is
         added under any other name:
@@ -12727,6 +12732,11 @@ class UnichartNotebook:
                     merged[b_col] == 0, np.nan,
                     100 * ((merged[s_col] - merged[b_col]) / merged[b_col])
                 )
+                # Units (see unit()): a DLPCT_ column is always a percentage; a
+                # DL_ column is in its parameter's unit, unless it has its own.
+                self.axis_units[f"DLPCT_{parm}"] = '%'
+                if parm in self.axis_units:
+                    self.axis_units.setdefault(f"DL_{parm}", self.axis_units[parm])
             if delta_cols:
                 merged = pd.concat(
                     [merged, pd.DataFrame(delta_cols, index=merged.index)], axis=1)

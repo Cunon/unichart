@@ -815,6 +815,23 @@ def test_delta_sets_plot():
     _draw(call)
 
 
+def test_delta_gives_dlpct_the_percent_unit():
+    """delta() always sets '%' on each DLPCT_ column; a DL_ column takes its
+    parameter's unit, unless it already has one."""
+    nb = _notebook()
+    with redirect_stdout(io.StringIO()):
+        nb.unit({'DLPCT_cht_c': 'pct', 'cht_c': '°C', 'rpm': 'rpm', 'DL_rpm': 'rev/min'})
+        nb.delta(base_idx=0, study_indices=1, align_on='time_s',
+                 delta_parms=['cht_c', 'eta_pct', 'rpm'])
+        nb.select(len(nb.sets) - 1)
+    assert nb.axis_units == {
+        'cht_c': '°C', 'DL_cht_c': '°C', 'DLPCT_cht_c': '%',
+        'DLPCT_eta_pct': '%',
+        'rpm': 'rpm', 'DL_rpm': 'rev/min', 'DLPCT_rpm': '%'}
+    got = _suffixes(nb, lambda n: n.plot(x='time_s', y=['DL_eta_pct', 'DLPCT_eta_pct']))
+    assert (got['yaxis'], got['yaxis2']) == (None, '%'), got
+
+
 def test_delta_multi_key_and_match_modes():
     """align_on takes several keys (a flight envelope); match= picks nearest,
     interp, exact or positional pairing. A study 2% above a linear base reads
